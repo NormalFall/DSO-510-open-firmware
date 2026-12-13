@@ -13,7 +13,8 @@
  * events (keys) or state (scope results, GUI dirty flags) instead of printing.
  *
  * Console commands: help, info, flash, keys, lcd, sine on|off, buzzer off,
- * scope, selftest, tasks, off, iap hold, iapflag, dump, locktest, update.
+ * scope, battery, selftest, tasks, off, iap hold, iapflag, dump, locktest,
+ * update.
  */
 
 #include "FreeRTOS.h"
@@ -51,7 +52,7 @@ static void print_help(void)
 {
   uart_puts("commands:\r\n");
   uart_puts("  help        this text\r\n");
-  uart_puts("  info        uptime, key, charger, DMA, heap state\r\n");
+  uart_puts("  info        uptime, key, charger, battery, DMA, heap state\r\n");
   uart_puts("  tasks       FreeRTOS task table\r\n");
   uart_puts("  flash       read W25Q64 JEDEC/MID\r\n");
   uart_puts("  keys        raw state of keys 1..9\r\n");
@@ -60,6 +61,7 @@ static void print_help(void)
   uart_puts("  sine off    stop DAC sine\r\n");
   uart_puts("  buzzer off  silence the buzzer\r\n");
   uart_puts("  scope [n] [hz]  capture external ADC and print CSV\r\n");
+  uart_puts("  battery     battery voltage, capacity, charger state\r\n");
   uart_puts("  selftest    run peripheral checks\r\n");
   uart_puts("  off         power off (drives PD3 low)\r\n");
   uart_puts("  iap hold    reset and wait for OK-held (physical key)\r\n");
@@ -226,6 +228,29 @@ static void cmd_scope(const char *args)
   app_scope_print_csv();
 }
 
+static void cmd_battery(void)
+{
+  battery_view_t b;
+  app_battery_view(&b);
+
+  if (!b.valid) {
+    uart_puts("battery: no sample yet (house task polls once per second)\r\n");
+    return;
+  }
+
+  uart_printf("battery  : raw=%u adc=%lu mV pack=%lu mV\r\n", b.raw,
+              (unsigned long)battery_adc_mv(b.raw), (unsigned long)b.mv);
+  uart_printf("range    : raw %u..%u -> pack %lu..%lu mV (since boot)\r\n",
+              b.raw_min, b.raw_max,
+              (unsigned long)battery_mv(b.raw_min),
+              (unsigned long)battery_mv(b.raw_max));
+  uart_printf("capacity : %lu%% (sampled %lu ms ago)\r\n",
+              (unsigned long)b.pct, (unsigned long)b.age_ms);
+  uart_printf("charger  : %s\r\n", charger_present() ? "yes" : "no");
+  uart_printf("scale    : %lu mV full scale (BATTERY_FULLSCALE_MV)\r\n",
+              (unsigned long)BATTERY_FULLSCALE_MV);
+}
+
 static void handle_command(const char *cmd)
 {
   if (strcmp(cmd, "help") == 0) {
@@ -241,6 +266,17 @@ static void handle_command(const char *cmd)
     uart_printf("tick     : %lu\r\n", (unsigned long)xTaskGetTickCount());
     uart_printf("last key : %d\r\n", last_key);
     uart_printf("charger  : %d\r\n", charger_present());
+    {
+      battery_view_t b;
+      app_battery_view(&b);
+      if (b.valid) {
+        uart_printf("battery  : %lu mV (%lu%%), raw %u, adc %lu mV\r\n",
+                    (unsigned long)b.mv, (unsigned long)b.pct, b.raw,
+                    (unsigned long)battery_adc_mv(b.raw));
+      } else {
+        uart_puts("battery  : no sample yet\r\n");
+      }
+    }
     uart_printf("dma      : %s\r\n",
                 dma_ok > 0 ? "running" : (dma_ok == 0 ? "software" : "?"));
     uart_printf("heap     : %lu free, %lu min ever\r\n",
@@ -277,6 +313,8 @@ static void handle_command(const char *cmd)
   } else if (strcmp(cmd, "buzzer off") == 0) {
     buzzer_off();
     uart_puts("buzzer off\r\n");
+  } else if (strcmp(cmd, "battery") == 0) {
+    cmd_battery();
   } else if (strncmp(cmd, "scope", 5) == 0) {
     cmd_scope(cmd + 5);
   } else if (strcmp(cmd, "selftest") == 0) {
@@ -288,6 +326,18 @@ static void handle_command(const char *cmd)
                 (jedec != 0 && jedec != 0xFFFFFF) ? "PASS" : "FAIL",
                 (unsigned long)jedec);
     uart_printf("  charger     : %d\r\n", charger_present());
+    {
+      battery_view_t b;
+      app_battery_view(&b);
+      if (b.valid) {
+        uart_printf("  battery     : %lu mV (%lu%%), raw %u\r\n",
+                    (unsigned long)b.mv, (unsigned long)b.pct, b.raw);
+      } else {
+        uart_puts("  battery     : no sample yet\r\n");
+      }
+    }
+    uart_printf("  batt table  : %s\r\n",
+                battery_selftest() == 0 ? "PASS" : "FAIL");
     uart_printf("  keys        :");
     for (int i = 1; i <= 9; i++) uart_printf(" %d=%d", i, key_is_down(i));
     uart_puts("\r\n");
@@ -487,6 +537,22 @@ int main(void)
   uart_puts("DAC/TMR6/DMA2 started (1 kHz sine on PA4)\r\n");
   dso510_scope_init();
   uart_puts("scope front end ready (PB0-7 data, PB8 clock)\r\n");
+
+  int batt_rc = battery_init();
+  {
+    uint16_t raw = 0;
+    if (batt_rc != 0) {
+      uart_printf("battery: ADC init failed (rc=%d)\r\n", batt_rc);
+    } else if (battery_read(&raw) == 0) {
+      uart_printf("battery: %lu mV (%lu%%), raw %u, adc %lu mV, charger %s\r\n",
+                  (unsigned long)battery_mv(raw),
+                  (unsigned long)battery_percent(battery_mv(raw)), raw,
+                  (unsigned long)battery_adc_mv(raw),
+                  charger_present() ? "yes" : "no");
+    } else {
+      uart_puts("battery: ADC conversion timed out\r\n");
+    }
+  }
 
   /* Shared state / queues must exist before the tasks start. */
   app_ui_init();

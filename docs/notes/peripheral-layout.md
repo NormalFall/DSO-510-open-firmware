@@ -248,6 +248,18 @@ requested frequency; `FUN_0801B8DC` configures the DAC, DMA2 C3 and PA4.
   starts conversion and reads `ADC1.ODT`.
 - ADC1 therefore samples channel 13 (the battery divider) and the result is
   used to drive the battery icon / low-battery warning.
+- Scaling and table: `v = raw * 3.3 / 4095 * 2` (doubles, constant at
+  `0x08009738`; the `* 2` is an inlined `__aeabi_dadd(x, x)`), then
+  `v > 4.06` -> 100 %, `> 3.98` -> 90, `> 3.92` -> 80, `> 3.87` -> 70,
+  `> 3.82` -> 60, `> 3.79` -> 50, `> 3.77` -> 40, `> 3.74` -> 30, `> 3.68`
+  -> 15, else 5.  While the charger is present the ADC is skipped and 100 % is
+  stored.  The percentage is only allowed to drop (`min()` against the stored
+  value) until the next charge.
+- That implies a 2:1 divider with a 3.3 V reference (6.6 V full scale).
+  Measured on hardware the scale is ~8 % high: a fully charged pack reads raw
+  ~2770, so the custom firmware uses `BATTERY_FULLSCALE_MV = 6200`
+  (`4095 * 4200 / 2770`) in `include/dso510.h`.  The `house` task samples the
+  ADC once per second (`battery_init()` / `battery_read()` in `src/dso510.c`).
 
 ## 9. USB / IAP
 

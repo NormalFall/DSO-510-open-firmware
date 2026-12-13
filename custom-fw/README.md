@@ -70,7 +70,8 @@ kernel API; it only fills the CDC rings.
 
 Console diagnostics: `info` prints uptime, heap free/minimum and the DMA
 state, `tasks` prints the live FreeRTOS task table (state, priority, stack
-high-water mark), `dacdbg`/`dacrate` cover the DAC DMA path.
+high-water mark), `dacdbg`/`dacrate` cover the DAC DMA path, and `battery`
+prints the ADC count, pack voltage and capacity estimate.
 
 ## Build
 
@@ -229,6 +230,7 @@ Key API groups:
 | DAC | `dac_init`, `dac_start`, `dac_stop`, `dac_dma_running` |
 | buzzer | `buzzer_off`, `buzzer_beep(ms)` |
 | scope | `dso510_scope_init`, `dso510_scope_capture`, `dso510_scope_find_trigger`, `dso510_scope_print_csv` |
+| battery | `battery_init`, `battery_read`, `battery_mv`, `battery_adc_mv`, `battery_percent`, `battery_selftest` |
 | GUI | `gui_init`, `gui_clear`, `gui_text`, `gui_printf`, `gui_fill_rect`, `gui_frame`, `gui_bar`, `gui_plot`, `gui_flush` |
 | power | `power_off`, `system_reset`, `charger_present` |
 
@@ -300,6 +302,7 @@ The demo's on-screen page shows:
 - W25Q64 flash ID
 - charger/USB state
 - last key code
+- battery capacity (%), pack voltage
 - DAC/DMA state
 - scope rate, sample count, min/max and trigger index
 - a live waveform preview of the last capture
@@ -328,7 +331,7 @@ Console commands:
 scope 512 100000     capture 512 samples at 100 kHz, print CSV
 scope 1024 10000     capture 1k samples at 10 kHz
 scope                defaults to 512 samples at 100 kHz
-selftest             run clock/flash/keys/scope/DAC checks
+selftest             run clock/flash/keys/battery/scope/DAC checks
 ```
 
 Example capture output:
@@ -353,9 +356,12 @@ python3 tools/scope_plot.py /dev/ttyUSB0 --samples 1024 --rate 10000 --save cap.
 
 The demo image is the test harness for the library:
 
-- `selftest` checks the clock tick, W25Q64 ID, charger input, key inputs,
-  a 256-sample scope capture and the DAC/DMA state.
-- `info` reports the current key, charger and DMA state.
+- `selftest` checks the clock tick, W25Q64 ID, charger input, battery voltage,
+  the capacity table, key inputs, a 256-sample scope capture and the DAC/DMA
+  state.
+- `info` reports the current key, charger, battery and DMA state.
+- `battery` prints the raw ADC count, ADC-pin voltage, pack voltage, the pack
+  range since boot, capacity estimate and charger state.
 - `lcd` re-initialises the panel and redraws the status page.
 - `keys` prints the raw state of all nine keys.
 - `flash`, `sine on|off`, `off`, `tasks` exercise the remaining blocks.
@@ -369,6 +375,72 @@ power-hold / system-enable line: the stock `shutdown_or_poweroff()` at
 
 If the unit does not actually lose power, PD3 is not the latch on your board;
 use the hardware power button long-press or disconnect the battery.
+
+## Battery
+
+The pack is measured through the divider on **PC3 = ADC1 channel 13**, the
+same channel the stock power monitor (`FUN_08009408`) uses:
+
+```text
+PC3       ADC1_IN13, 12-bit, 3.3 V nominal reference (VDDA), 239.5 cycles
+sequence  one conversion, OSN1 = channel 13, ordinary group, software trigger
+ADCDIV    CRM_CFG ADCDIV = 2 -> PCLK2 / 6 = 20 MHz ADC clock
+owner     RTOS `house` task, one sample per second
+```
+
+`battery_read()` returns the raw count, `battery_mv()` scales it to pack
+millivolts and `battery_percent()` applies the capacity table recovered from
+the stock monitor (4.06 V -> 100 %, 3.98 -> 90, 3.92 -> 80, 3.87 -> 70,
+3.82 -> 60, 3.79 -> 50, 3.77 -> 40, 3.74 -> 30, 3.68 -> 15, below -> 5).
+`battery_selftest()` checks both sides of every threshold plus the scaling end
+points, and `selftest` runs it.
+
+The stock monitor scales the count as `raw * 3.3 / 4095 * 2` - the compiler
+emits `__aeabi_dadd(x, x)` after the multiply - i.e. it assumes a 2:1 divider
+and a 3.3 V reference (6.6 V full scale).  That reads about 8 % high on this
+board: a fully charged pack reads raw ~2770, which the stock scale would call
+4.47 V.  The constant is therefore measured, not assumed:
+
+```c
+/* include/dso510.h */
+#define BATTERY_FULLSCALE_MV 6200u   /* pack mV at raw == 4095 */
+```
+
+With the charger idle (PA8 high, pack at rest) the count sat at ~2770 and a
+full 1S Li-ion is 4.20 V, so `4095 * 4200 / 2770 = 6210 mV`.  To refine it with
+a multimeter, read `battery` and rebuild with
+`BATTERY_FULLSCALE_MV = pack_mV * 4095 / raw`.  A wrong constant only shifts
+the reported voltage/capacity; it cannot damage anything.
+
+```text
+> battery
+battery  : raw=2757 adc=2222 mV pack=4174 mV
+range    : raw 2753..2761 -> pack 4168..4180 mV (since boot)
+capacity : 100% (sampled 991 ms ago)
+charger  : no
+scale    : 6200 mV full scale (BATTERY_FULLSCALE_MV)
+```
+
+`range` is the min/max of every sample since boot, which makes the divider
+calibration easy: with the charger off the pack voltage settles lower, so the
+range shows both ends without extra probes.
+
+`charger` is PA8, active low.  On this unit it reads `no` while USB is still
+attached once the pack is full - the pin follows the charger's "charging"
+state rather than raw VBUS presence.
+
+### Hardware test
+
+`tools/test_battery.py` drives the USB CDC console and checks the whole path:
+conversions, formulas, capacity table, sample freshness, min/max, the
+`info`/`selftest`/`tasks` agreement, and that no RTOS fault was printed.  It
+can flash the image first and follows the device through re-enumeration:
+
+```sh
+python3 tools/test_battery.py --port auto                       # test only
+python3 tools/test_battery.py --port auto --flash build/dso510-custom.bin
+python3 tools/test_battery.py --port auto --expect absent       # pre-flash build
+```
 
 ## Serial console
 
@@ -387,7 +459,7 @@ The firmware prints a banner, the flash IDs and key events.  Commands:
 
 ```text
 help        command list
-info        uptime, last key, charger, DMA, heap state
+info        uptime, last key, charger, battery, DMA, heap state
 tasks       FreeRTOS task table (state/prio/stack high-water)
 flash       read W25Q64 JEDEC/MID
 keys        raw state of keys 1..9
@@ -397,6 +469,7 @@ sine on     start DAC sine
 sine off    stop DAC sine
 buzzer off  silence the buzzer
 scope [n] [hz]  capture external ADC and print CSV
+battery     battery voltage, capacity, charger state
 selftest    run peripheral checks
 off         power off (PD3 low)
 iap hold    prompt, reset after 2 s (hold OK through the reset)

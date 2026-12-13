@@ -282,6 +282,27 @@ typedef struct {
 
 #define ADC1  ((ADC_Type *)0x40012400u)
 
+/*
+ * Bits used by the battery reader.  Names and positions follow the
+ * AT32F403A/407 ADC chapter; the sequence layout differs from STM32: OSQ3
+ * holds OSN1..OSN6, OSQ1 holds OSN13..OSN16 and OCLEN.
+ */
+#define ADC_STS_OCCE          (1u << 1)   /* ordinary conversion end */
+#define ADC_CTRL1_SQEN        (1u << 8)   /* sequence mode enable */
+#define ADC_CTRL2_ADCEN       (1u << 0)   /* A/D converter enable */
+#define ADC_CTRL2_RPEN        (1u << 1)   /* repeat mode; unused, we read one-shot */
+#define ADC_CTRL2_ADCAL       (1u << 2)   /* calibration, reads 0 when done */
+#define ADC_CTRL2_ADCALINIT   (1u << 3)   /* calibration init, reads 0 when done */
+#define ADC_CTRL2_DTALIGN     (1u << 11)  /* 0 = right aligned */
+#define ADC_CTRL2_OCTEN       (1u << 20)  /* trigger mode, ordinary group */
+#define ADC_CTRL2_OCSWTRG     (1u << 22)  /* software trigger, ordinary group */
+#define ADC_CTRL2_OCTESEL_L(v) (((v) & 7u) << 17)
+#define ADC_CTRL2_OCTESEL_H   (1u << 25)
+#define ADC_SPT1_CSPT(c, v)   (((v) & 7u) << (((c) - 10u) * 3u)) /* ch 10..17 */
+#define ADC_OSQ1_OCLEN_MASK   (0xFu << 20) /* conversions - 1 */
+#define ADC_OSQ1_OCLEN(v)     (((v) & 0xFu) << 20)
+#define ADC_OSQ3_OSN1(v)      ((v) & 0x1Fu)
+
 /* ------------------------------------------------------------------ */
 /* Convenience                                                        */
 /* ------------------------------------------------------------------ */

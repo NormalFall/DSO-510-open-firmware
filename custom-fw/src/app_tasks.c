@@ -161,10 +161,20 @@ static void draw_ui(const ui_state_t *ui)
   gui_printf(rv, y + 3 * dy, value, bg, 2, "%u/%u", ui->scope.min,
              ui->scope.max);
 
-  gui_text(8, y + 4 * dy, "Trig", label, bg, 1);
-  gui_printf(80, y + 4 * dy, value, bg, 2, "%lu",
+  gui_text(8, y + 4 * dy, "Batt", label, bg, 1);
+  if (ui->battery_valid) {
+    gui_printf(80, y + 4 * dy, ui->battery_pct > 20u ? good : bad, bg, 2,
+               "%lu%%", (unsigned long)ui->battery_pct);
+    gui_printf(132, y + 4 * dy + 4, value, bg, 1, "%lu.%02luV",
+               (unsigned long)(ui->battery_mv / 1000u),
+               (unsigned long)((ui->battery_mv % 1000u) / 10u));
+  } else {
+    gui_text(80, y + 4 * dy, "--", label, bg, 2);
+  }
+
+  gui_text(rx, y + 4 * dy, "Trig", label, bg, 1);
+  gui_printf(rv, y + 4 * dy, value, bg, 2, "%lu",
              (unsigned long)ui->scope.trigger);
-  gui_text(168, y + 4 * dy, "serial: help / scope", label, bg, 1);
 
   gui_text(8, 126, "Scope capture (PB0-7, TMR4, scope task)", label, bg, 1);
   int py = 140;
@@ -289,6 +299,19 @@ void app_scope_view(scope_view_t *out)
   app_ui_unlock();
 }
 
+void app_battery_view(battery_view_t *out)
+{
+  ui_state_t *ui = app_ui_lock();
+  out->valid = ui->battery_valid;
+  out->raw = ui->battery_raw;
+  out->raw_min = ui->battery_raw_min;
+  out->raw_max = ui->battery_raw_max;
+  out->mv = ui->battery_mv;
+  out->pct = ui->battery_pct;
+  out->age_ms = out->valid ? millis() - ui->battery_ms : 0u;
+  app_ui_unlock();
+}
+
 void app_scope_print_csv(void)
 {
   /* Single console-task caller, so a file-static snapshot is enough and
@@ -312,6 +335,7 @@ void app_house_task(void *arg)
   TickType_t last_wake = xTaskGetTickCount();
   TickType_t held_since = 0;
   uint32_t start_ms = millis();
+  uint32_t next_batt_ms = start_ms;
   int held_key = 0;
 
   for (;;) {
@@ -347,6 +371,29 @@ void app_house_task(void *arg)
       }
     } else {
       held_key = 0;
+    }
+
+    /* Battery: this task owns ADC1.  Sample once per second, like the stock
+     * 1 s power monitor; the GUI and the console only read the snapshot. */
+    if ((int32_t)(millis() - next_batt_ms) >= 0) {
+      uint16_t raw = 0;
+      next_batt_ms += 1000u;
+
+      if (battery_read(&raw) == 0) {
+        ui_state_t *batt = app_ui_lock();
+        if (!batt->battery_valid || raw < batt->battery_raw_min) {
+          batt->battery_raw_min = raw;
+        }
+        if (!batt->battery_valid || raw > batt->battery_raw_max) {
+          batt->battery_raw_max = raw;
+        }
+        batt->battery_raw = raw;
+        batt->battery_mv = battery_mv(raw);
+        batt->battery_pct = battery_percent(batt->battery_mv);
+        batt->battery_ms = millis();
+        batt->battery_valid = 1;
+        app_ui_unlock();
+      }
     }
 
     /* DAC: confirm the DMA-driven sine is running, otherwise fall back to

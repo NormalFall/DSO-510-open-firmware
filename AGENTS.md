@@ -48,6 +48,12 @@ Behavioural statements only - no sizes, no hashes:
   This exercises the `CONTROL.SPSEL` hand-over for old and new images.
 - The DAC DMA path (TMR6 -> DMA2 C3 -> DAC1) is live and produces the 1 kHz
   sine on PA4 instead of the software fallback.
+- The battery reader is live: ADC1 channel 13 (PC3) converts once per second,
+  the count is stable to about +/-1 count, a full pack maps to ~4.18 V, the
+  `house` task owns the ADC, `selftest` reports the capacity table PASS, and
+  the GUI shows a `Batt` row.  An in-app update over an image that was already
+  sampling the ADC no longer breaks the calibration (it did before
+  `battery_init()` was made to reset the converter).
 
 ## Agent-specific invariants
 
@@ -86,6 +92,15 @@ Behavioural statements only - no sizes, no hashes:
   output from interleaving.
 - The `scope` task owns TMR4 and DMA1 channel 7.  Do not call
   `dso510_scope_capture()` from another task; use `app_scope_capture()`.
+- The `house` task owns ADC1 (battery divider on PC3) and samples it once per
+  second into `ui_state_t`.  Do not call `battery_read()` from another task or
+  from an interrupt; the console and the GUI read the snapshot.
+- **ADC1 state survives an in-app update** (the jump does not reset
+  peripherals), so `battery_init()` must clear `CTRL1`/`CTRL2`/`STS` and let
+  the converter settle before reconfiguring and calibrating.  Without that,
+  re-flashing while the previous image was sampling corrupted the calibration
+  on hardware: a 2.27 V input read back as 47 mV.  `battery_init()` returns
+  non-zero if calibration or the priming conversion fails.
 - `ui_state_t` is shared through `app_ui_lock()`/`app_ui_unlock()`.  Do not
   read or write it without the mutex.
 - The updater runs inside the `console` task (busy loop while
@@ -200,10 +215,24 @@ hard that the power button does not respond; then disconnect battery/USB).
   trigger PA0 (EXINT0).
 - Keys: K1 PD2, K2 PC9, K3 PC7, K4 PC8, K5 PC6, K6 PD13, K7 PB15, K8 PB14,
   K9 PB13.  Codes 1..9; long press 0x0A..0x0E.
+- Battery sense: **ADC1 channel 13 on PC3** (12-bit, 3.3 V ref on VDDA,
+  ADCDIV = 2 -> 20 MHz ADC clock).  One conversion, OSN1 = channel 13,
+  ordinary group, software trigger; the stock `FUN_08009408` uses the same
+  channel and the capacity table in `battery_percent()`.  The stock scaling
+  is `raw * 3.3 / 4095 * 2` (it doubles via `__aeabi_dadd(x, x)`), i.e. a 2:1
+  divider with a 3.3 V reference = 6.6 V full scale; measured on hardware that
+  reads ~8 % high (a full pack is raw ~2770, stock calls it 4.47 V).
+  `BATTERY_FULLSCALE_MV` in `include/dso510.h` is the measured pack voltage at
+  raw == 4095 (6200 mV, from a full 1S Li-ion at 4.20 V); refine it against a
+  multimeter if needed.  The stock monitor only samples while unplugged and
+  forces 100 % while charging.  Verified on hardware: stable to ±1 count, one
+  fresh sample per second.
 - Buzzer: TMR11 CH1 (PB9).  Stock default is silent; `backlight_init()` sets
   `TMR11->C1DT = 0`.
-- Charger/USB detect: PA8, **active low** (`GPIOA.IDT bit 8 == 0` means
-  present/charging).
+- Charger/USB detect: PA8, **active low** (`GPIOA.IDT bit 8 == 0`).  Measured
+  on hardware: low while the charger IC is charging, high once the pack is
+  full even with USB still attached - so it is a "charging" status, not raw
+  VBUS presence.
 - Power hold: PD3 (driven low by `power_off()`).
 
 ## Bootloader facts (from `firmware/dumps/bootloader.bin`)
@@ -239,7 +268,8 @@ custom-fw/
   include/FreeRTOSConfig.h     kernel configuration (240 MHz, 1 kHz, 16 KiB heap)
   include/usb_serial.h         USB CDC console API
   src/dso510.c                 clocks, GPIO, UART, SPI3/W25Q, LCD, keys,
-                               DAC, buzzer, charger, internal flash, reset
+                               DAC, buzzer, charger, battery ADC, internal
+                               flash, reset
   src/rtos_time.c              SysTick/tick hand-over, millis, delay_ms, hooks
   src/app_tasks.c              console/scope/house/GUI task bodies, ui_state_t
   src/dso510_scope.c           external ADC capture via TMR4 + DMA1 C7
@@ -253,6 +283,7 @@ custom-fw/
   third_party/at32usb/         vendor USB device/CDC stack + CMSIS
   third_party/freertos/        FreeRTOS-Kernel 11.1.0 (MIT)
   tools/update.py              host updater
+  tools/test_battery.py        hardware test: flash + verify the battery path
   tools/watch_iap.sh           wait for Msc iap volume
   tools/scope_plot.py          CSV scope plotter
 ```
@@ -262,7 +293,8 @@ Task layout (see `include/dso510_rtos.h`):
 ```text
 console  prio 4  3 KiB    USB/USART console, updater loop (only console writer)
 scope    prio 3  2 KiB    owns TMR4 + DMA1 C7, queue-driven captures
-house    prio 2  1.25 KiB 10 ms keys, long press, DAC/DMA supervision
+house    prio 2  1.25 KiB 10 ms keys, long press, DAC/DMA supervision, 1 s
+                         battery sample (owns ADC1)
 gui      prio 1  2 KiB    framebuffer redraw on notify or 1 s timeout
 IDLE     prio 0  0.75 KiB wfi
 ```
@@ -292,7 +324,8 @@ Agent-relevant commands:
 info        uptime, DMA state, heap free/min-ever
 tasks       5 tasks + state/prio/stack high-water marks
 flash       W25Q64 JEDEC/MID (must be EF4017/EF16)
-selftest    clock / SPI flash / scope / DAC-DMA checks
+selftest    clock / SPI flash / battery / scope / DAC-DMA checks
+battery     raw ADC count, ADC-pin mV, pack mV, capacity %, charger
 scope [n] [hz]  capture external ADC, prints CSV
 dacdbg      TMR6/DAC/DMA2 C3 register dump
 dacrate     DAC DMA request rate (expect ~100 kHz)
@@ -391,13 +424,28 @@ make update PORT=/dev/ttyACM0
 
 # on the USB console
 flash          # expect EF4017 / EF16
-selftest       # clock, SPI flash, scope
+selftest       # clock, SPI flash, battery, scope
 info           # uptime, DMA state (want `dma: running`), heap free/min ever
+battery        # raw count, adc mV, pack mV, capacity %, charger
 dacrate        # expect ~100 kHz request rate
 tasks          # 5 tasks, stack high-water marks > 0
 scope 512 100000
 help
 ```
+
+Battery reader, including a flash-and-verify run (finds the CDC port itself,
+follows re-enumeration, checks formulas/table/freshness/min-max and that
+`info`/`selftest`/`tasks` agree):
+
+```sh
+cd custom-fw
+python3 tools/test_battery.py --port auto
+python3 tools/test_battery.py --port auto --flash build/dso510-custom.bin
+```
+
+Run the `--flash` form twice in a row when touching the ADC init: the second
+flash exercises the "ADC already running from the previous image" path that
+broke the calibration once.
 
 After boot the console must print a banner ending in a line like
 

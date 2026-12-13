@@ -7,7 +7,8 @@
  *                      and the in-app updater loop
  *   scope    (prio 3)  owns TMR4/DMA1 channel 7 and the ADC sample buffer;
  *                      captures are requested over a queue
- *   house    (prio 2)  10 ms key scan + long press + DAC/DMA supervision
+ *   house    (prio 2)  10 ms key scan + long press + DAC/DMA supervision +
+ *                      1 s battery sample (owns ADC1)
  *   gui      (prio 1)  redraws the 320x240 framebuffer on notification or
  *                      once per second
  *
@@ -58,8 +59,27 @@ typedef struct {
   int last_key;
   int charger;
   int dma_ok;
+  /* Battery, sampled once per second by the house task (ADC1 channel 13). */
+  int battery_valid;
+  uint16_t battery_raw;
+  uint16_t battery_raw_min;
+  uint16_t battery_raw_max;
+  uint32_t battery_mv;
+  uint32_t battery_pct;
+  uint32_t battery_ms;
   scope_view_t scope;
 } ui_state_t;
+
+/* Snapshot of the last battery sample, as shown by the GUI and `battery`. */
+typedef struct {
+  int valid;
+  uint16_t raw;
+  uint16_t raw_min;   /* range since boot (all samples this session) */
+  uint16_t raw_max;
+  uint32_t mv;
+  uint32_t pct;
+  uint32_t age_ms;
+} battery_view_t;
 
 /* Key / housekeeping events posted to the console task. */
 typedef enum {
@@ -96,6 +116,7 @@ int app_key_receive(key_event_t *event);   /* non-blocking, 1 = got one */
 int app_scope_capture(uint32_t count, uint32_t rate, uint32_t timeout_ms);
 void app_scope_view(scope_view_t *out);
 void app_scope_print_csv(void);
+void app_battery_view(battery_view_t *out);
 
 void app_tasks_report(void);   /* `tasks` console command */
 
