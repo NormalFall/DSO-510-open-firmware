@@ -13,18 +13,18 @@
  * events (keys) or state (scope results, GUI dirty flags) instead of printing.
  *
  * Console commands: help, info, flash, keys, lcd, sine on|off, buzzer off,
- * scope, battery, selftest, tasks, off, iap hold, iapflag, dump, locktest,
- * update.
+ * scope, battery, test, selftest, tasks, off, iap hold, iapflag, dump,
+ * locktest, update.
  */
 
 #include "FreeRTOS.h"
 #include "task.h"
 
-#include "dso510_regs.h"
+#include "regs.h"
 #include "dso510.h"
 #include "dso510_rtos.h"
 #include "usb_serial.h"
-#include "dso510_update.h"
+#include "update.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -63,6 +63,17 @@ static void print_help(void)
   uart_puts("  scope [n] [hz]  capture external ADC and print CSV\r\n");
   uart_puts("  battery     battery voltage, capacity, charger state\r\n");
   uart_puts("  selftest    run peripheral checks\r\n");
+  uart_puts("  test        interactive test screen: buttons + probe calibration\r\n");
+  uart_puts("  test exit   leave the test screen\r\n");
+  uart_puts("  test reset  clear the button coverage and calibration results\r\n");
+  uart_puts("  test cal    restart the probe calibration wizard\r\n");
+  uart_puts("  test report print the test screen results\r\n");
+  uart_puts("  test ref [mVpp]  CAL signal amplitude, default 3000 mVpp\r\n");
+  uart_puts("  test key <n>  inject a press (2..9; PWR powers the device off)\r\n");
+  uart_puts("  (physical MODE+OK toggles the status/test page)\r\n");
+  uart_puts("  cal [clear]  probe calibration applied to captures\r\n");
+  uart_puts("  frontend [n]  analog front-end range 0..9 (default from settings)\r\n");
+  uart_puts("  shot        stream the framebuffer as raw RGB565 (tools/screenshot.py)\r\n");
   uart_puts("  off         power off (drives PD3 low)\r\n");
   uart_puts("  iap hold    reset and wait for OK-held (physical key)\r\n");
   uart_puts("  iapflag     show the bootloader upgrade flag\r\n");
@@ -189,6 +200,10 @@ static void dump_region(uint32_t address, uint32_t length)
 /* ------------------------------------------------------------------ */
 /* Scope command helpers                                              */
 /* ------------------------------------------------------------------ */
+/* One shared capture snapshot: scope_view_t is ~2 KiB and both callers run in
+ * the console task (3 KiB stack), so it must not live on the stack. */
+static scope_view_t s_view;
+
 static void cmd_scope(const char *args)
 {
   uint32_t count = 512u;
@@ -220,11 +235,10 @@ static void cmd_scope(const char *args)
     return;
   }
 
-  scope_view_t view;
-  app_scope_view(&view);
-  uart_printf("# capture ok count=%lu rate=%luHz trigger=%lu\r\n",
-              (unsigned long)view.count, (unsigned long)view.rate,
-              (unsigned long)view.trigger);
+  app_scope_view(&s_view);
+  uart_printf("# capture ok count=%lu rate=%luHz trigger=%lu unit=%s\r\n",
+              (unsigned long)s_view.count, (unsigned long)s_view.rate,
+              (unsigned long)s_view.trigger, s_view.mv ? "mV" : "counts");
   app_scope_print_csv();
 }
 
@@ -249,6 +263,148 @@ static void cmd_battery(void)
   uart_printf("charger  : %s\r\n", charger_present() ? "yes" : "no");
   uart_printf("scale    : %lu mV full scale (BATTERY_FULLSCALE_MV)\r\n",
               (unsigned long)BATTERY_FULLSCALE_MV);
+}
+
+/* Stream the 320x240 RGB565 framebuffer so a host can save it as a PNG.  The
+ * binary payload goes over USB CDC only: USART1 at 115200 would take 13 s for
+ * 150 KiB and would stall the console for that long. */
+static void cmd_shot(void)
+{
+  if (!usb_serial_connected()) {
+    uart_puts("shot: no USB host attached (payload is 153600 bytes)\r\n");
+    return;
+  }
+
+  uart_printf("shot: framebuffer %ux%u rgb565le %lu bytes\r\n",
+              (unsigned)GUI_WIDTH, (unsigned)GUI_HEIGHT,
+              (unsigned long)((uint32_t)GUI_WIDTH * GUI_HEIGHT * 2u));
+
+  /* The gui task draws under the ui lock, so holding it freezes the buffer.
+   * The house task waits for it; that is a few hundred ms for a diagnostic. */
+  (void)app_ui_lock();
+  const uint16_t *fb = gui_framebuffer();
+  uint32_t count = (uint32_t)GUI_WIDTH * GUI_HEIGHT;
+  for (uint32_t i = 0; i < count; i++) {
+    uint16_t px = fb[i];
+    usb_serial_putc((char)(px & 0xFFu));
+    usb_serial_putc((char)(px >> 8));
+  }
+  app_ui_unlock();
+
+  uart_puts("shot: end\n");
+}
+
+/* Probe calibration as seen by the capture pipeline (board-level state). */
+static void cmd_cal(const char *args)
+{
+  const char *p = args;
+  while (*p == ' ') p++;
+
+  if (strncmp(p, "clear", 5) == 0) {
+    dso510_cal_clear();
+    /* Refresh the published view so it stops claiming mV. */
+    (void)app_scope_capture(512u, 100000u, 2000u);
+    uart_puts("cal: cleared (captures are raw counts again)\r\n");
+    app_ui_refresh();
+    return;
+  }
+
+  dso510_cal_t c;
+  dso510_cal_get(&c);
+  if (!c.valid) {
+    uart_puts("cal: none (captures are raw ADC counts)\r\n");
+    return;
+  }
+  uart_printf("cal      : range %d, %lu mVpp over %ld counts, bias %ld\r\n",
+              c.range, (unsigned long)c.ref_mvpp, (long)c.pp_counts,
+              (long)c.bias);
+  uart_printf("gain     : %ld.%ld mV/count, %ld mV full scale\r\n",
+              (long)(c.uv_per_count / 1000),
+              (long)(((c.uv_per_count < 0 ? -c.uv_per_count : c.uv_per_count) %
+                      1000) / 100),
+              (long)c.full_scale_mv);
+  uart_printf("measured : %lu ms ago (seq %lu)\r\n",
+              (unsigned long)(millis() - c.when_ms), (unsigned long)c.seq);
+}
+
+static void cmd_test(const char *args)
+{
+  const char *p = args;
+  while (*p == ' ') p++;
+
+  if (*p == '\0') {
+    if (app_test_active()) {
+      app_test_report();
+    } else {
+      app_test_enter();
+      app_test_report();
+    }
+    return;
+  }
+
+  if (strcmp(p, "exit") == 0) {
+    if (app_test_active()) {
+      app_test_exit();
+    } else {
+      uart_puts("test: the test screen is not active\r\n");
+    }
+  } else if (strcmp(p, "reset") == 0) {
+    app_test_reset();
+  } else if (strcmp(p, "cal") == 0) {
+    if (!app_test_active()) {
+      app_test_enter();
+    }
+    app_test_start_cal();
+  } else if (strcmp(p, "report") == 0) {
+    app_test_report();
+  } else if (strncmp(p, "key", 3) == 0) {
+    /* Inject a press through the same path as the house task, so the wizard
+     * can be exercised without hands on the buttons (and from a script). */
+    const char *q = p + 3;
+    while (*q == ' ') q++;
+    if (*q == '\0') {
+      uart_puts("test: usage: test key <2..9> (PWR is not testable)\r\n");
+    } else if (!app_test_active()) {
+      uart_puts("test: the test screen is not active (run `test` first)\r\n");
+    } else {
+      int code = (int)strtoul(q, NULL, 0);
+      uart_printf("test: injected key %s\r\n", key_name(code));
+      (void)app_test_key(code);
+    }
+  } else if (strncmp(p, "ref", 3) == 0) {
+    const char *q = p + 3;
+    while (*q == ' ') q++;
+    if (*q == '\0') {
+      uart_printf("test: reference %lu mV\r\n",
+                  (unsigned long)app_test_ref_mv());
+    } else {
+      app_test_set_ref((uint32_t)strtoul(q, NULL, 0));
+      uart_printf("test: reference %lu mV, re-measure the span step\r\n",
+                  (unsigned long)app_test_ref_mv());
+    }
+  } else {
+    uart_puts("test: usage: test [exit|reset|cal|report|ref [mV]|key <n>]\r\n");
+  }
+}
+
+/* Analog front-end range switch (stock FUN_08008834).  The pins are inputs
+ * driven through their pull direction, so read the pull back from ODT. */
+static void cmd_frontend(const char *args)
+{
+  const char *p = args;
+  while (*p == ' ') p++;
+  if (*p != '\0') {
+    frontend_set_range((int)strtol(p, NULL, 0));
+  }
+
+  uart_printf("frontend: range %d (saved %d)\r\n", frontend_range(),
+              frontend_saved_range());
+  uart_printf("  PC4=%d PC5=%d PE6=%d PE5=%d PE4=%d (pull up=1)\r\n",
+              (int)((GPIOC->odt >> 4) & 1u), (int)((GPIOC->odt >> 5) & 1u),
+              (int)((GPIOE->odt >> 6) & 1u), (int)((GPIOE->odt >> 5) & 1u),
+              (int)((GPIOE->odt >> 4) & 1u));
+  uart_printf("  CFG  GPIOC=%08lX GPIOE=%08lX\r\n",
+              (unsigned long)GPIOC->cfglr, (unsigned long)GPIOE->cfglr);
 }
 
 static void handle_command(const char *cmd)
@@ -283,7 +439,7 @@ static void handle_command(const char *cmd)
                 (unsigned long)xPortGetFreeHeapSize(),
                 (unsigned long)xPortGetMinimumEverFreeHeapSize());
   } else if (strcmp(cmd, "tasks") == 0) {
-    app_tasks_report();
+    app_debug_report();
   } else if (strcmp(cmd, "flash") == 0) {
     uint32_t id = flash_read_jedec_id();
     uint32_t mid = flash_read_mid();
@@ -315,6 +471,14 @@ static void handle_command(const char *cmd)
     uart_puts("buzzer off\r\n");
   } else if (strcmp(cmd, "battery") == 0) {
     cmd_battery();
+  } else if (strcmp(cmd, "test") == 0 || strncmp(cmd, "test ", 5) == 0) {
+    cmd_test(cmd + 4);
+  } else if (strcmp(cmd, "cal") == 0 || strncmp(cmd, "cal ", 4) == 0) {
+    cmd_cal(cmd + 3);
+  } else if (strcmp(cmd, "shot") == 0) {
+    cmd_shot();
+  } else if (strcmp(cmd, "frontend") == 0 || strncmp(cmd, "frontend ", 9) == 0) {
+    cmd_frontend(cmd + 8);
   } else if (strncmp(cmd, "scope", 5) == 0) {
     cmd_scope(cmd + 5);
   } else if (strcmp(cmd, "selftest") == 0) {
@@ -346,10 +510,10 @@ static void handle_command(const char *cmd)
 
     int rc = app_scope_capture(256u, 100000u, 5000u);
     if (rc == 0) {
-      scope_view_t view;
-      app_scope_view(&view);
-      uart_printf("  scope       : PASS (min=%u max=%u rate=%luHz)\r\n",
-                  view.min, view.max, (unsigned long)view.rate);
+      app_scope_view(&s_view);
+      uart_printf("  scope       : PASS (min=%d max=%d %s, rate=%luHz)\r\n",
+                  s_view.min, s_view.max, s_view.mv ? "mV" : "counts",
+                  (unsigned long)s_view.rate);
     } else {
       uart_printf("  scope       : FAIL (rc=%d)\r\n", rc);
     }
@@ -446,10 +610,24 @@ void app_console_task(void *arg)
     key_event_t ev;
     while (app_key_receive(&ev)) {
       switch (ev.kind) {
-      case KEY_EVENT_PRESS:
-        uart_printf("\r\nKEY %s  (t=%lu ms)\r\n> ", key_name(ev.key),
-                    (unsigned long)millis());
+      case KEY_EVENT_PRESS: {
+        if (app_test_screen_chord(ev.key)) {
+          /* MODE+OK: flip between the status and test pages. */
+          uart_printf("\r\nCHORD %s+%s\r\n", key_name(KEY_MODE),
+                      key_name(KEY_OK));
+          if (app_test_active()) {
+            app_test_exit();
+          } else {
+            app_test_enter();
+          }
+          uart_puts("> ");
+          break;
+        }
+        int used = app_test_key(ev.key);
+        uart_printf("\r\nKEY %s  (t=%lu ms)%s\r\n> ", key_name(ev.key),
+                    (unsigned long)millis(), used ? " [test]" : "");
         break;
+      }
       case KEY_EVENT_LONG_PRESS:
         uart_printf("\r\nLong press on %s -> reset\r\n", key_name(ev.key));
         delay_ms(50);
@@ -537,6 +715,9 @@ int main(void)
   dac_init();
   dac_start();
   uart_puts("DAC/TMR6/DMA2 started (1 kHz sine on PA4)\r\n");
+  frontend_init();
+  uart_printf("analog front end ready (range %d, stock saved %d)\r\n",
+              frontend_range(), frontend_saved_range());
   dso510_scope_init();
   uart_puts("scope front end ready (PB0-7 data, PB8 clock)\r\n");
 
@@ -554,6 +735,11 @@ int main(void)
     } else {
       uart_puts("battery: ADC conversion timed out\r\n");
     }
+  }
+
+  /* Calibration state (mutex + defaults) must exist before any task runs. */
+  if (dso510_cal_init() != 0) {
+    uart_puts("cal: failed to create the calibration mutex\r\n");
   }
 
   /* Shared state / queues must exist before the tasks start. */

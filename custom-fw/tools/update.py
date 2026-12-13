@@ -15,6 +15,7 @@ Usage:
 
 import argparse
 import binascii
+import re
 import sys
 import time
 
@@ -24,8 +25,16 @@ MAX_LEN = 0x45480
 MIN_LEN = 0x1000
 CHUNK = 128
 
+# The console prompt is "\r\n> ".  A bare ">" also matches the banner's
+# "-> PLL 240 MHz" and the help text's "update <len> <crc32>", which would
+# return before the real prompt and leave output queued.
+PROMPT = re.compile(rb"(?:\r\n|\A)> ")
+
 
 def read_until(ser, needle, timeout):
+    """Read until `needle` (bytes or compiled pattern) matches; (buf, found)."""
+    pat = (needle if hasattr(needle, "search")
+           else re.compile(re.escape(needle)))
     deadline = time.time() + timeout
     buf = bytearray()
     while time.time() < deadline:
@@ -35,7 +44,7 @@ def read_until(ser, needle, timeout):
             return bytes(buf), False
         if data:
             buf.extend(data)
-            if needle in buf:
+            if pat.search(buf):
                 return bytes(buf), True
         else:
             time.sleep(0.02)
@@ -73,7 +82,7 @@ def main():
         ser.reset_input_buffer()
         time.sleep(0.3)
         ser.write(b"\r")
-        read_until(ser, b">", 1.0)
+        read_until(ser, PROMPT, 1.0)
 
         cmd = f"update {length} 0x{crc:08X}\r".encode()
         ser.write(cmd)

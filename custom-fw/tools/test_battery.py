@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 USB_VID = "2e3c"
 USB_PID = "5740"
 
-# Mirrors battery_percent() in src/dso510.c (stock capacity table).
+# Mirrors battery_percent() in src/dso510/dso510.c (stock capacity table).
 PERCENT_TABLE = [
     (4060, 100), (3980, 90), (3920, 80), (3870, 70), (3820, 60),
     (3790, 50), (3770, 40), (3740, 30), (3680, 15),
@@ -42,6 +42,13 @@ CAPACITY_RE = re.compile(
 CHARGER_RE = re.compile(r"charger\s*:\s*(yes|no)")
 SCALE_RE = re.compile(r"scale\s*:\s*(\d+) mV full scale")
 BOOT_MARK = "DSO-510 custom firmware"
+
+# The console prints its prompt as "\r\n> ".  Matching a bare ">" is not
+# enough: command output contains arrows and angle brackets (the banner's
+# "-> PLL 240 MHz", help's "update <len> <crc32>" and "test key <n>"), so an
+# unanchored match stops in the middle of a response and leaves the rest in
+# the ring, corrupting every following command.
+PROMPT = re.compile(rb"(?:\r\n|\A)> ")
 
 FAULTS = ("RTOS ASSERT", "STACK OVERFLOW", "MALLOC FAILED", "HardFault")
 
@@ -91,6 +98,8 @@ class Console:
         self.ser.close()
 
     def _read_until(self, needle, timeout):
+        pat = (needle if hasattr(needle, "search")
+               else re.compile(re.escape(needle)))
         deadline = time.time() + timeout
         buf = bytearray()
         while time.time() < deadline:
@@ -100,7 +109,7 @@ class Console:
                 return bytes(buf), False
             if chunk:
                 buf.extend(chunk)
-                if needle in buf:
+                if pat.search(buf):
                     return bytes(buf), True
             else:
                 time.sleep(0.01)
@@ -108,7 +117,7 @@ class Console:
 
     def sync(self, timeout=3.0):
         """Drain pending output and prove the console answers a command."""
-        buf, _ = self._read_until(b">", timeout)
+        buf, _ = self._read_until(PROMPT, timeout)
         text, answered = self.cmd("help", timeout=3.0, expect=r"commands:",
                                   attempts=2)
         return (buf.decode(errors="replace") + text), answered
@@ -122,7 +131,7 @@ class Console:
         text = ""
         for _ in range(max(1, attempts)):
             self.ser.write(line.encode() + b"\r")
-            out, _ = self._read_until(b">", timeout)
+            out, _ = self._read_until(PROMPT, timeout)
             text += out.decode(errors="replace")
             if expect is None or re.search(expect, text):
                 if self.verbose:
@@ -145,7 +154,7 @@ def wait_for_console(timeout=25.0, baud=115200):
                 continue
             # Collect boot output that is still streaming (banner + the boot
             # battery sample), then require a real answer from the console.
-            boot, _ = con._read_until(b">", 0.5)
+            boot, _ = con._read_until(PROMPT, 0.5)
             text, ok = con.cmd("help", timeout=2.0, expect=r"commands:",
                                attempts=1)
             if ok:

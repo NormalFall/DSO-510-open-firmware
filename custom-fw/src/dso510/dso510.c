@@ -12,7 +12,7 @@
  *   - battery divider on PC3 (ADC1 channel 13)
  */
 
-#include "dso510_regs.h"
+#include "regs.h"
 #include "dso510.h"
 #include "usb_serial.h"
 
@@ -36,6 +36,7 @@ void dso510_init(uint32_t uart_baud)
   (void)lcd_init();
   dac_init();
   dac_start();
+  frontend_init();
   (void)dso510_scope_init();
   (void)battery_init();
 }
@@ -925,6 +926,101 @@ int iap_request(void)
 
   /* Unknown layout: refuse rather than erase something that may be code. */
   return -8;
+}
+
+/* ------------------------------------------------------------------ */
+/* Analog front end: input range / attenuator switch                   */
+/* ------------------------------------------------------------------ */
+/* Recovered from the stock app (`FUN_08008834`).  PC4, PE6, PE5 and PE4
+ * select the input divider; PC5 is a separate strap.  The switch control
+ * inputs are high impedance, so the stock firmware configures them as inputs
+ * and uses the *pull* direction (SCR/CLR while the pin is a pull-up/pull-down
+ * input) to drive them.
+ *
+ * The custom firmware did not do this at all: the pins stayed in their reset
+ * state, no divider was selected and the ADC input floated - captures were
+ * noise near the bottom of the range and no probe signal ever arrived, which
+ * is why the probe calibration could never work. */
+#define FRONTEND_SETTINGS_ADDR 0x08006000u
+
+/* bit3 = PC4, bit2 = PE6, bit1 = PE5, bit0 = PE4 (high = pull-up) */
+static const uint8_t frontend_pattern[10] = {
+    0x8u | 0x4u,         /* 0: 1 1 0 0 */
+    0x8u,                /* 1: 1 0 0 0 */
+    0x8u | 0x4u | 0x2u,  /* 2: 1 1 1 0 */
+    0x8u | 0x1u,         /* 3: 1 0 0 1 */
+    0x8u | 0x4u | 0x1u,  /* 4: 1 1 0 1 */
+    0x0u,                /* 5: 0 0 0 0 */
+    0x4u,                /* 6: 0 1 0 0 */
+    0x2u,                /* 7: 0 0 1 0 */
+    0x1u,                /* 8: 0 0 0 1 */
+    0x4u | 0x1u,         /* 9: 0 1 0 1 */
+};
+
+static int s_frontend_range;
+
+/* Range code the stock app keeps in its settings page (0..9). */
+int frontend_saved_range(void)
+{
+  uint32_t settings = *(volatile uint32_t *)FRONTEND_SETTINGS_ADDR;
+  uint32_t code = (settings >> 16) & 0xFFu;
+  return (code <= 9u) ? (int)code : 0;
+}
+
+void frontend_set_range(int range)
+{
+  if (range < 0 || range > 9) {
+    range = 0;
+  }
+  uint8_t bits = frontend_pattern[range];
+
+  CRM_APB2EN |= CRM_APB2EN_GPIOC | CRM_APB2EN_GPIOE;
+  gpio_config(GPIOC, 1u << 4, GPIO_CFG_IN_PULL);
+  gpio_config(GPIOE, (1u << 4) | (1u << 5) | (1u << 6), GPIO_CFG_IN_PULL);
+
+  if (bits & 0x8u) {
+    gpio_set(GPIOC, 1u << 4);
+  } else {
+    gpio_clear(GPIOC, 1u << 4);
+  }
+  if (bits & 0x4u) {
+    gpio_set(GPIOE, 1u << 6);
+  } else {
+    gpio_clear(GPIOE, 1u << 6);
+  }
+  if (bits & 0x2u) {
+    gpio_set(GPIOE, 1u << 5);
+  } else {
+    gpio_clear(GPIOE, 1u << 5);
+  }
+  if (bits & 0x1u) {
+    gpio_set(GPIOE, 1u << 4);
+  } else {
+    gpio_clear(GPIOE, 1u << 4);
+  }
+
+  s_frontend_range = range;
+}
+
+int frontend_range(void)
+{
+  return s_frontend_range;
+}
+
+void frontend_init(void)
+{
+  CRM_APB2EN |= CRM_APB2EN_GPIOC | CRM_APB2EN_GPIOE;
+
+  /* PC5 is a strap, not part of the divider: the stock app pulls it low when
+   * the low byte of the saved settings is 0 (the factory value). */
+  gpio_config(GPIOC, 1u << 5, GPIO_CFG_IN_PULL);
+  if (((*(volatile uint32_t *)FRONTEND_SETTINGS_ADDR >> 8) & 0xFFu) == 0u) {
+    gpio_clear(GPIOC, 1u << 5);
+  } else {
+    gpio_set(GPIOC, 1u << 5);
+  }
+
+  frontend_set_range(frontend_saved_range());
 }
 
 /* ------------------------------------------------------------------ */

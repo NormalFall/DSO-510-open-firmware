@@ -49,7 +49,7 @@ there still prints on both consoles.
 | `IDLE` | 0 | 0.75 KiB | `wfi` |
 
 Priorities and stack sizes are compile-time constants in
-`include/dso510_rtos.h`, alongside `configTOTAL_HEAP_SIZE`.  Their *actual*
+`src/page/dso510_rtos.h`, alongside `configTOTAL_HEAP_SIZE`.  Their *actual*
 consumption is not written down anywhere: `tasks` prints each task's remaining
 stack and `info` prints the free/minimum heap, so measure before resizing.
 
@@ -175,16 +175,33 @@ recognises a normal archive-attribute file.
 
 ## Library
 
-The reusable API is in `include/dso510.h` (register map in
-`include/dso510_regs.h`, RTOS layer in `include/dso510_rtos.h`).  The
+The reusable API is in `src/dso510/dso510.h` (register map in
+`src/dso510/regs.h`, RTOS layer in `src/page/dso510_rtos.h`).  The
 implementation is split into:
 
-- `src/dso510.c` — clock, GPIO, UART, SPI flash, LCD, keys, DAC, PWM, power
+Board/library layer (`src/dso510/`, headers next to their sources):
+
+- `src/dso510/dso510.c` — clock, GPIO, UART, SPI flash, LCD, keys, DAC, PWM,
+  power, analog front end
+- `src/dso510/scope.c` — external ADC/oscilloscope capture
+- `src/dso510/gui.c` + `src/dso510/font5x7.c` — 320x240 framebuffer,
+  text, bars, plots
+- `src/dso510/cal.c` — probe calibration state (board level), applied by
+  the capture pipeline
+- `src/dso510/update.c` — W25Q staging + CRC32 + RAM programmer
+
+Pages and shared UI state (`src/page/`, headers next to their sources):
+
+- `src/page/dso510_rtos.h` — task layout, `ui_state_t`, page APIs
+- `src/page/app_debug.c` — console/scope/housekeeping/GUI tasks, `ui_state_t`,
+  status page
+- `src/page/app_test.c` — interactive test page: button coverage + probe
+  calibration
+
+Entry point, kernel glue and console transport (`src/`):
+
 - `src/rtos_time.c` — SysTick/tick hand-over, `millis()`, `delay_ms()`, kernel hooks
-- `src/app_tasks.c` — console/scope/housekeeping/GUI tasks, shared `ui_state_t`
 - `src/main.c` — bring-up, task creation, console command table
-- `src/dso510_scope.c` — external ADC/oscilloscope capture
-- `src/dso510_gui.c` + `src/font5x7.c` — 320x240 framebuffer, text, bars, plots
 - `src/usb_serial.c` + `third_party/at32usb/` — USB CDC-ACM console
 
 The board library itself is still plain C: `systick_init()`, `millis()` and
@@ -230,6 +247,8 @@ Key API groups:
 | DAC | `dac_init`, `dac_start`, `dac_stop`, `dac_dma_running` |
 | buzzer | `buzzer_off`, `buzzer_beep(ms)` |
 | scope | `dso510_scope_init`, `dso510_scope_capture`, `dso510_scope_find_trigger`, `dso510_scope_print_csv` |
+| calibration | `dso510_cal_init`, `dso510_cal_get`, `dso510_cal_set`, `dso510_cal_clear`, `dso510_cal_valid`, `dso510_cal_apply` |
+| front end | `frontend_init`, `frontend_set_range`, `frontend_range`, `frontend_saved_range` |
 | battery | `battery_init`, `battery_read`, `battery_mv`, `battery_adc_mv`, `battery_percent`, `battery_selftest` |
 | GUI | `gui_init`, `gui_clear`, `gui_text`, `gui_printf`, `gui_fill_rect`, `gui_frame`, `gui_bar`, `gui_plot`, `gui_flush` |
 | power | `power_off`, `system_reset`, `charger_present` |
@@ -282,7 +301,7 @@ again.  Use **OK + Power** (or `iap hold` while holding OK) instead.
 
 ## GUI / text
 
-`src/dso510_gui.c` keeps a full 320x240 16-bit framebuffer in SRAM and renders
+`src/dso510/gui.c` keeps a full 320x240 16-bit framebuffer in SRAM and renders
 the classic 5x7 bitmap font at scale 1..4.  Drawing is clipped and cheap;
 `gui_flush()` pushes the whole buffer to the XMC 8080 bus.
 
@@ -292,7 +311,7 @@ gui_clear(0x0000);
 gui_fill_rect(0, 0, 320, 24, 0x001F);
 gui_text(6, 4, "DSO-510 RTOS", 0xFFFF, 0x001F, 2);
 gui_printf(8, 40, 0xFFFF, 0x0000, 2, "flash: %06lX", id);
-gui_plot(8, 140, 304, 96, samples, count, 0x07FF, 0x0000);
+gui_plot(8, 140, 304, 96, samples, count, lo, hi, 0x07FF, 0x0000);
 gui_flush();
 ```
 
@@ -333,16 +352,18 @@ scope 512 100000     capture 512 samples at 100 kHz, print CSV
 scope 1024 10000     capture 1k samples at 10 kHz
 scope                defaults to 512 samples at 100 kHz
 selftest             run clock/flash/keys/battery/scope/DAC checks
+test                 switch the LCD to the interactive test page
 ```
 
-Example capture output:
+Example capture output (raw counts when no calibration is applied, millivolts
+once one is):
 
 ```text
-# capture ok count=512 rate=100000Hz trigger=137
-# scope count=512 rate=100000Hz min=12 max=245
-index,value
-0,127
-1,128
+# capture ok count=512 rate=100000Hz trigger=44 unit=mV
+# scope count=512 rate=100000Hz min=-1500 max=1681 unit=mV
+index,mv
+0,1373
+1,1392
 ...
 ```
 
@@ -367,6 +388,113 @@ The demo image is the test harness for the library:
 - `keys` prints the raw state of all nine buttons (`PWR`, `RUN`, `UP`, `DOWN`,
   `MODE`, `AUTO`, `RIGHT`, `OK`, `LEFT`).
 - `flash`, `sine on|off`, `off`, `tasks` exercise the remaining blocks.
+- `shot` streams the framebuffer as raw RGB565 over USB CDC;
+  `tools/screenshot.py` turns it into a PNG (`python3 tools/screenshot.py
+  --port /dev/ttyACM0 -o page.png`).  The 153600-byte payload is USB only, so
+  the USART1 mirror at 115200 does not stall the console for 13 s.
+
+## Interactive test page (`test`)
+
+The status page is read-only.  For a human in the loop there is a second page,
+reached with the `test` console command and left with `test exit`; the header
+then reads `DSO-510 TEST`.  It is driven by the physical buttons, so it needs
+no console at all once it is up - **MODE + OK** flips between the status page
+and the test page in both directions (the second key of the pair is the chord,
+so holding MODE and pressing OK never advances the calibration).
+
+```text
+Buttons           4x2 grid of RUN UP DOWN MODE / AUTO RIGHT OK LEFT.  PWR is
+                  left out on purpose: pressing it powers the device off.  A
+                  button is green once it has been seen, and its frame lights
+                  up while it is held.  "8/8" means every test button reached
+                  the key queue through the house task.
+Probe calibration Hook the probe to the CAL output and press OK.  One press
+                  sweeps the ten front-end range codes, keeps the most
+                  sensitive range that still has headroom to the ADC rails,
+                  measures the peak-to-peak count of the calibration signal
+                  and reports the probe-referred gain and the full scale at
+                  that range.
+live state        battery voltage/capacity, charger, DMA, USB, flash ID,
+                  last key and the GUI frame counter.
+```
+
+Console side of the same page:
+
+```text
+test                 show the test page (or print its results if active)
+test exit            back to the status page
+test reset           clear button coverage and the calibration results
+test cal             re-arm the wizard ("hook the probe to CAL")
+test report          print the button/calibration results
+test ref [mVpp]      amplitude of the CAL signal (default 3000 mVpp); a done
+                     calibration is invalidated when it changes
+test key <n>         inject a button press (2..9) through the same path as
+                     the house task (scripted testing, no hands required)
+```
+
+Where the calibration lives: it is **board-level state**, not part of the UI.
+`src/dso510/cal.c` owns one `dso510_cal_t` (valid flag, front-end range, bias,
+measured peak-to-peak counts, reference amplitude, uV/count, full scale,
+timestamp) behind a small mutex.  The capture pipeline applies it, so every
+consumer of `scope_view_t` - the status page, `scope`, `selftest`, the CSV dump
+- gets probe-referred millivolts and none of them needs to know calibration
+exists:
+
+```text
+scope task:  dso510_scope_capture()   raw 8-bit DMA buffer
+             dso510_cal_get()         snapshot; lock held for the copy only
+             dso510_cal_apply()       raw counts -> mV, lock released
+             app_ui_lock()            publish, lock held for the copy only
+```
+
+`cal` prints that state, `cal clear` drops it (captures go back to raw counts).
+The test page only drives the *measurement* and keeps its own state machine in
+`ui_state_t.test`; the numbers it shows come from the snapshot the gui task
+mirrors into `ui_state_t.cal` once per redraw.
+
+The measurement: the CAL output is a 1 kHz square wave, so the wizard measures
+amplitude, not a DC level (the analog front end is AC coupled and biased at
+mid-scale, which is why an earlier version of this page - two DC steps, "0 V"
+then "3.3 V" - could never succeed; see the front-end note below):
+
+```text
+pp_counts    = max - min of 512 samples at 100 kHz (first samples skipped)
+mv_per_count = ref_mvpp / pp_counts                      (probe referred)
+full scale   = mv_per_count * 255                        (mV at that range)
+```
+
+A step is reported `PASS` when `pp_counts >= 8` and the chosen range is not
+clipped (`pp_counts <= 200`, i.e. ~10 % headroom).  The wizard clears the old
+calibration before sweeping (so the sweep sees raw counts) and restores it if
+the new measurement fails.
+
+Range codes and the values measured on hardware with a probe on the CAL output
+(same 1 kHz square, counts p-p at 100 kHz):
+
+```text
+code  0   1    2   3   4    5    6   7   8   9
+pp   81  173  35  17   9  165   84  42  18   9
+```
+
+So there are five attenuation steps (about a factor of two each), each
+available in two banks (PC4 high/low).  `frontend [n]` selects a code by hand
+and prints the switch state; the default after boot comes from the stock
+settings page (`0x08006000 >> 16`).
+
+### Analog front-end note
+
+The input divider is switched by four pins that the firmware drives through
+their *pull direction* (the switch inputs are high impedance): PC4, PE6, PE5
+and PE4, plus the PC5 strap.  The stock app does this in `FUN_08008834`; the
+custom firmware ignored it at first, which left the front end unconfigured and
+the ADC input floating - captures were noise near the bottom of the range and
+no probe signal ever arrived.  `frontend_init()` in `src/dso510/dso510.c` now applies
+the stock table (recovered from `FUN_08008834`) at boot.
+
+Every key press is still printed by the console task (`KEY OK (t=...) [test]`)
+so the button path and the LCD grid can be checked against each other.  The
+test page is drawn from `ui_state_t` under the ui mutex, so the GUI task keeps
+redrawing while the console task performs the calibration captures.
 
 ## Buttons
 
@@ -386,7 +514,7 @@ not an encoder):
 
 The stock short-press codes are 1..9; the stock long-press codes 0x0A..0x0E
 exist only for `PWR`, `RUN`, `MODE`, `AUTO` and `OK`.  `key_name()` in
-`src/dso510.c` maps a code to the printed legend (`PWR`, `RUN`, `UP`, `DOWN`,
+`src/dso510/dso510.c` maps a code to the printed legend (`PWR`, `RUN`, `UP`, `DOWN`,
 `MODE`, `AUTO`, `RIGHT`, `OK`, `LEFT`, or `--` before the first press) and the
 updater/housekeeping code keeps using the numeric codes internally.
 
@@ -427,7 +555,7 @@ board: a fully charged pack reads raw ~2770, which the stock scale would call
 4.47 V.  The constant is therefore measured, not assumed:
 
 ```c
-/* include/dso510.h */
+/* src/dso510/dso510.h */
 #define BATTERY_FULLSCALE_MV 6200u   /* pack mV at raw == 4095 */
 ```
 
@@ -496,6 +624,10 @@ buzzer off  silence the buzzer
 scope [n] [hz]  capture external ADC and print CSV
 battery     battery voltage, capacity, charger state
 selftest    run peripheral checks
+test        interactive test page: buttons + probe calibration
+test exit   leave the test page (also: reset/cal/report/ref <mVpp>/key <n>)
+frontend [n]  select the analog front-end range code 0..9
+shot        stream the framebuffer as raw RGB565 (tools/screenshot.py)
 off         power off (PD3 low)
 iap hold    prompt, reset after 2 s (hold OK through the reset)
 iapflag     show the bootloader upgrade flag
@@ -508,7 +640,8 @@ locktest    PD13 GPIO write-protect diagnostic
 `iap hold` drops the USB D+ pull-up, resets, and expects you to hold **OK** so
 the bootloader stays in IAP.  Holding any key except K1 for 3 seconds also
 resets the MCU (the key task posts an event and the console task performs the
-reset); hold OK through that reset to land in IAP.
+reset); hold OK through that reset to land in IAP.  The one exception is
+MODE+OK, which is the status/test page toggle and therefore never resets.
 
 ## LCD note
 

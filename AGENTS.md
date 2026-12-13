@@ -54,6 +54,23 @@ Behavioural statements only - no sizes, no hashes:
   the GUI shows a `Batt` row.  An in-app update over an image that was already
   sampling the ADC no longer breaks the calibration (it did before
   `battery_init()` was made to reset the converter).
+- The analog front end works: with the probe on the CAL output the scope sees
+  a 1 kHz square wave, and the ten range codes produce the attenuation ladder
+  above.  Without `frontend_init()` the input floated (mean ≈ 18, no signal).
+- The capture pipeline applies the calibration: before a measurement `scope`
+  dumps raw counts (`min=80 max=192 unit=counts`); after it the same signal
+  comes back as millivolts (`min=-1500 max=1681 unit=mV`, bias removed), and
+  the status page plots it with its `[mV]` caption.
+- The `test` page probe calibration auto-ranges and reports PASS with
+  `173 counts p-p at 3000 mVpp -> 17.3 mV/count, 4421 mV full scale` (range 1)
+  when the probe is on the CAL output.
+- The interactive `test` page renders (header `DSO-510 TEST`), the 4x2 button
+  grid (RUN..LEFT; PWR is excluded because it powers the device off) lights up
+  as presses arrive, the probe-calibration wizard advances on
+  OK and reports FAIL/PASS from real captures, and both `test exit` and the
+  physical MODE+OK chord return to the status page unchanged.  `shot` +
+  `tools/screenshot.py` reproduce both pages pixel-exactly, which is how the
+  layout was checked without a camera.
 
 ## Agent-specific invariants
 
@@ -101,8 +118,38 @@ Behavioural statements only - no sizes, no hashes:
   re-flashing while the previous image was sampling corrupted the calibration
   on hardware: a 2.27 V input read back as 47 mV.  `battery_init()` returns
   non-zero if calibration or the priming conversion fails.
+- Probe calibration state is **board-level** (`src/dso510/cal.c`), not UI state.
+  The `scope` task takes a snapshot with `dso510_cal_get()`, converts the raw
+  DMA buffer with `dso510_cal_apply()` and only then publishes under the ui
+  lock - the calibration mutex is never held across a conversion, a capture or
+  console output.  `scope_view_t` therefore carries `int16_t` samples in mV
+  (`mv == 1`) or raw counts (`mv == 0`), and the test page's numbers are a
+  display mirror in `ui_state_t.cal` refreshed by the gui task (lock order
+  ui -> cal; the calibration module never takes the ui lock).
+- Anything that copies `scope_view_t` (~2 KiB) must use a static: the console
+  task stack is 3 KiB (`cmd_scope`/`selftest` share one file-static view).
 - `ui_state_t` is shared through `app_ui_lock()`/`app_ui_unlock()`.  Do not
-  read or write it without the mutex.
+  read or write it without the mutex.  This includes the test-page state
+  (`ui_state_t.test`) and the `screen` selector.
+- The button-coverage test covers keys 2..9 only (`TEST_KEY_MASK` 0x03FC);
+  PWR is excluded because pressing it powers the device off, so it can never
+  be part of a coverage pass.
+- MODE+OK (keys 5+8) toggles the status and test pages.  The chord is decided
+  in the console task by `app_test_screen_chord()`, which checks the *other*
+  key's pin when a press event arrives (so both press orders work and no event
+  is pulled back out of the queue).  The house task must skip the 3 s
+  long-press reset while both are down, otherwise holding the chord reboots
+  the device.
+- The test page (`src/page/app_test.c`) is driven by the console task only:
+  `app_test_key()` is called from the key-event loop, and its calibration
+  captures go through `app_scope_capture()` so the `scope` task stays the only
+  owner of TMR4/DMA1.  `app_test_draw()` is called from the `gui` task only.
+  Do not call `dso510_scope_capture()` directly from the test code, and do not
+  run a capture while holding the ui mutex (the GUI would freeze).
+- `shot` holds the ui mutex for the duration of the 153600-byte dump (that is
+  what keeps the framebuffer consistent) and writes the payload with
+  `usb_serial_putc()` only - never through `uart_putc()`, which would block on
+  USART1 for 13 s at 115200.
 - The updater runs inside the `console` task (busy loop while
   `dso510_update_active()`).  `ram_program_app` still executes with
   interrupts masked (`cpsid i`) and never returns, so no kernel code may run
@@ -119,7 +166,7 @@ Behavioural statements only - no sizes, no hashes:
 - USB IRQ 20 is set to NVIC priority 6 (below
   `configMAX_SYSCALL_INTERRUPT_PRIORITY` = 5) and must not call FreeRTOS APIs;
   it only fills the CDC rings.
-- Keep `configTOTAL_HEAP_SIZE` and the task stacks in `include/dso510_rtos.h`
+- Keep `configTOTAL_HEAP_SIZE` and the task stacks in `src/page/dso510_rtos.h`
   in sync.  `info` prints free/min-ever heap and `tasks` prints the stack
   high-water marks — check them before shrinking anything.
 - `configASSERT`, the stack-overflow hook and the malloc-failed hook all halt
@@ -213,6 +260,24 @@ hard that the power button does not respond; then disconnect battery/USB).
     0xAB (release power-down), 0x66 (enable reset), 0x99 (reset).
 - External ADC: 3PA1030 parallel data PB0–PB7, sample clock PB8 (TMR4_CH3),
   trigger PA0 (EXINT0).
+- **Analog front end / input divider:** PC4, PE6, PE5 and PE4 select the range,
+  PC5 is a strap.  The switch inputs are high impedance, so they are driven by
+  the pin *pull direction* (SCR/CLR while the pin is an input with
+  pull-up/pull-down), exactly like the stock `FUN_08008834`.  Range code table
+  (bit3 PC4, bit2 PE6, bit1 PE5, bit0 PE4, high = pull-up):
+
+  ```text
+  code: 0    1    2    3    4    5    6    7    8    9
+  bits: 1100 1000 1110 1001 1101 0000 0100 0010 0001 0101
+  ```
+
+  The default code after boot comes from the stock settings page
+  (`*(uint32_t *)0x08006000 >> 16`, 0..9).  Measured with a probe on the CAL
+  output (1 kHz square, 512 samples at 100 kHz, counts p-p): code 1 ≈ 173,
+  0 ≈ 81, 6 ≈ 84, 7 ≈ 42, 2 ≈ 35, 8 ≈ 18, 3 ≈ 17, 4/9 ≈ 9 - five ~2x
+  attenuation steps in two banks.  The front end is AC coupled and biased at
+  mid-scale (mean ≈ 128-132), so **DC levels cannot be measured**; calibrate
+  amplitude (Vpp), not a DC offset.
 - Keys: K1 PD2 (PWR), K2 PC9 (RUN), K3 PC7 (UP), K4 PC8 (DOWN),
   K5 PC6 (MODE), K6 PD13 (AUTO), K7 PB15 (RIGHT), K8 PB14 (OK),
   K9 PB13 (LEFT).  Codes 1..9; long press 0x0A..0x0E.
@@ -221,7 +286,7 @@ hard that the power button does not respond; then disconnect battery/USB).
   `RIGHT` and `OK` are the three-way wheel on the top edge (turn left, turn
   right, push) and are **not** an encoder - they are scanned as three ordinary
   GPIO keys, so a wheel move produces a normal press event.  The printed names
-  come from `key_name()` in `src/dso510.c` (used by the LCD, `info`, `keys`,
+  come from `key_name()` in `src/dso510/dso510.c` (used by the LCD, `info`, `keys`,
   `selftest` and the console key events).
 - Battery sense: **ADC1 channel 13 on PC3** (12-bit, 3.3 V ref on VDDA,
   ADCDIV = 2 -> 20 MHz ADC clock).  One conversion, OSN1 = channel 13,
@@ -230,7 +295,7 @@ hard that the power button does not respond; then disconnect battery/USB).
   is `raw * 3.3 / 4095 * 2` (it doubles via `__aeabi_dadd(x, x)`), i.e. a 2:1
   divider with a 3.3 V reference = 6.6 V full scale; measured on hardware that
   reads ~8 % high (a full pack is raw ~2770, stock calls it 4.47 V).
-  `BATTERY_FULLSCALE_MV` in `include/dso510.h` is the measured pack voltage at
+  `BATTERY_FULLSCALE_MV` in `src/dso510/dso510.h` is the measured pack voltage at
   raw == 4095 (6200 mV, from a full 1S Li-ion at 4.20 V); refine it against a
   multimeter if needed.  The stock monitor only samples while unplugged and
   forces 100 % while charging.  Verified on hardware: stable to ±1 count, one
@@ -268,35 +333,44 @@ hard that the power button does not respond; then disconnect battery/USB).
 
 ```text
 custom-fw/
-  include/dso510.h             public board API
-  include/dso510_regs.h        minimal AT32 register map
-  include/dso510_gui.h         GUI API
-  include/dso510_rtos.h        RTOS task layout, ui_state_t, priorities/stacks
-  include/dso510_update.h      updater API
-  include/FreeRTOSConfig.h     kernel configuration (240 MHz, 1 kHz, 16 KiB heap)
-  include/usb_serial.h         USB CDC console API
-  src/dso510.c                 clocks, GPIO, UART, SPI3/W25Q, LCD, keys,
-                               DAC, buzzer, charger, battery ADC, internal
-                               flash, reset
-  src/rtos_time.c              SysTick/tick hand-over, millis, delay_ms, hooks
-  src/app_tasks.c              console/scope/house/GUI task bodies, ui_state_t
-  src/dso510_scope.c           external ADC capture via TMR4 + DMA1 C7
-  src/dso510_gui.c             320×240 framebuffer, text, bars, plot
-  src/font5x7.c                Adafruit-GFX 5×7 font (BSD)
-  src/usb_serial.c             USB CDC-ACM console (AT32 USB stack)
-  src/dso510_update.c          W25Q staging + CRC32 + RAM programmer
-  src/main.c                   bring-up, task creation, console commands
-  src/startup.c                vector table (SVC/PendSV/SysTick + USB IRQ 20)
-  src/reset.S                  SP, data/bss/ramfunc copy, FPU, VTOR
+  src/dso510/                  board/library layer (self-contained modules,
+                               headers next to their sources)
+    dso510.h                   public board API
+    regs.h                     minimal AT32 register map
+    dso510.c                   clocks, GPIO, UART, SPI3/W25Q, LCD, keys, DAC,
+                               buzzer, charger, battery ADC, front end,
+                               internal flash, reset
+    cal.h/.c                   probe calibration state (board level),
+                               applied by the capture pipeline
+    scope.c                    external ADC capture via TMR4 + DMA1 C7
+    gui.h/.c                   320×240 framebuffer, text, bars, plot
+    font5x7.h/.c               Adafruit-GFX 5×7 font (BSD)
+    update.h/.c                W25Q staging + CRC32 + RAM programmer
+  src/page/                    pages + shared UI state
+    dso510_rtos.h              RTOS task layout, ui_state_t, page APIs
+    app_debug.c                console/scope/house/GUI task bodies, ui_state_t,
+                               status page
+    app_test.c                 interactive test page: button coverage and
+                               the probe-calibration measurement
+  include/                     kernel/USB configuration headers
+    FreeRTOSConfig.h           kernel configuration (240 MHz, 1 kHz, 16 KiB heap)
+    usb_serial.h               USB CDC console API
+  src/                         entry point, kernel glue, console transport
+    rtos_time.c                SysTick/tick hand-over, millis, delay_ms, hooks
+    usb_serial.c               USB CDC-ACM console (AT32 USB stack)
+    main.c                     bring-up, task creation, console commands
+    startup.c                  vector table (SVC/PendSV/SysTick + USB IRQ 20)
+    reset.S                    SP, data/bss/ramfunc copy, FPU, VTOR
   third_party/at32usb/         vendor USB device/CDC stack + CMSIS
   third_party/freertos/        FreeRTOS-Kernel 11.1.0 (MIT)
   tools/update.py              host updater
   tools/test_battery.py        hardware test: flash + verify the battery path
   tools/watch_iap.sh           wait for Msc iap volume
   tools/scope_plot.py          CSV scope plotter
+  tools/screenshot.py          `shot` -> PNG (framebuffer over USB CDC)
 ```
 
-Task layout (see `include/dso510_rtos.h`):
+Task layout (see `src/page/dso510_rtos.h`):
 
 ```text
 console  prio 4  3 KiB    USB/USART console, updater loop (only console writer)
@@ -318,7 +392,7 @@ Important linker/startup details:
   (~150 KiB) plus the 16 KiB FreeRTOS heap and the task/queue state; run
   `make report` for the current total and the remaining RAM.
 - `.noinit` holds the boot counter shown in the LCD header as `boot N`
-  (owned by `app_tasks.c`).
+  (owned by `src/page/app_debug.c`).
 
 ## Console
 
@@ -338,6 +412,11 @@ scope [n] [hz]  capture external ADC, prints CSV
 dacdbg      TMR6/DAC/DMA2 C3 register dump
 dacrate     DAC DMA request rate (expect ~100 kHz)
 dump [a] [n]    hex dump internal flash
+test [exit|reset|cal|report|ref <mV>|key <n>]
+                interactive test page (buttons + probe calibration)
+shot            stream the framebuffer as raw RGB565 over USB CDC
+frontend [n]    analog front-end range code 0..9 (no arg = print state)
+cal [clear]     probe calibration applied to captures (no arg = print state)
 update <len> <crc32>  stage and program a new app image
 ```
 
@@ -385,7 +464,7 @@ update <len> <crc32>  stage and program a new app image
   - `RTOS ASSERT <file>:<line>` right after the banner: vector table slots
     11/14 are wrong, or `configASSERT` caught a bad handler installation.
   - `RTOS STACK OVERFLOW in '<task>'`: raise that task's stack in
-    `include/dso510_rtos.h` (and/or `configTOTAL_HEAP_SIZE`).
+    `src/page/dso510_rtos.h` (and/or `configTOTAL_HEAP_SIZE`).
   - `RTOS MALLOC FAILED`: increase `configTOTAL_HEAP_SIZE`.
   - Console alive but LCD never redraws: the `gui` task is blocked on the
     `ui_state_t` mutex; check for code holding `app_ui_lock()` across a
@@ -438,7 +517,19 @@ battery        # raw count, adc mV, pack mV, capacity %, charger
 dacrate        # expect ~100 kHz request rate
 tasks          # 5 tasks, stack high-water marks > 0
 scope 512 100000
+test               # test page: press the eight test buttons, then calibrate
+test key 8         # inject OK: auto-range + measure the CAL signal
+test report        # button coverage + calibration result
+frontend 0         # analog front-end range code (0..9)
+test exit          # back to the status page
 help
+```
+
+Screenshot either page from the host (needs pyserial):
+
+```sh
+cd custom-fw
+python3 tools/screenshot.py --port /dev/ttyACM0 -o page.png
 ```
 
 Battery reader, including a flash-and-verify run (finds the CDC port itself,
@@ -477,7 +568,7 @@ then USB disconnects and re-enumerates as `2e3c:5740`.
 
 ## Licensing / third-party
 
-- `src/font5x7.c`: Adafruit-GFX classic 5×7 font, BSD.
+- `src/dso510/font5x7.c`: Adafruit-GFX classic 5×7 font, BSD.
 - `third_party/freertos/`: FreeRTOS-Kernel 11.1.0, MIT.
 - `third_party/at32usb/`: Artery AT32F403A/407 USB device library, BSD-3-Clause.
 - CMSIS Core headers: Apache-2.0.

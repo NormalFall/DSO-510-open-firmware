@@ -162,9 +162,9 @@ exposes a USB CDC-ACM console (`/dev/ttyACM0`, 2e3c:5740) and a USART1 console
 on PA9/PA10 at 115200 8N1 (`help`, `info`, `tasks`, `flash`, `keys`, `lcd`,
 `sine on|off`, `buzzer off`, `scope`, `selftest`, `dacdbg`, `dacrate`, `off`,
 `iap hold`, `iapflag`, `update`, `dump`).  The reusable
-API lives in `custom-fw/include/dso510.h`; the external-ADC oscilloscope capture
-is in `custom-fw/src/dso510_scope.c` and streams CSV over the console.  The USB CDC console (`custom-fw/src/usb_serial.c`, using the AT32 USB device stack)
-and a small text/UI library (`custom-fw/src/dso510_gui.c`) render a 320x240 status page
+API lives in `custom-fw/src/dso510/dso510.h`; the external-ADC oscilloscope capture
+is in `custom-fw/src/dso510/scope.c` and streams CSV over the console.  The USB CDC console (`custom-fw/src/usb_serial.c`, using the AT32 USB device stack)
+and a small text/UI library (`custom-fw/src/dso510/gui.c`) render a 320x240 status page
 with uptime, flash ID, charger, keys, DMA state, scope stats and a waveform
 preview; the 5x7 font is the BSD-licensed Adafruit-GFX classic font.  The
 custom `update` command stages a new image in the W25Q64 at `0x400000`,

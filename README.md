@@ -103,7 +103,7 @@ Holding any other key for three seconds resets the MCU; holding `OK` while
 powering on is the recovery path into the vendor bootloader.  The custom
 firmware prints the button *names* (`OK`, `MODE`, ...) on the LCD and on the
 console - the mapping lives in `key_name()` in
-[`custom-fw/src/dso510.c`](custom-fw/src/dso510.c).
+[`custom-fw/src/dso510/dso510.c`](custom-fw/src/dso510/dso510.c).
 
 ## Getting started
 

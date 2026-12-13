@@ -39,7 +39,7 @@ SOFTWARE.
 
 ## Adafruit-GFX 5x7 bitmap font
 
-`src/font5x7.c` contains the classic Adafruit-GFX 5x7 font from
+`src/dso510/font5x7.c` contains the classic Adafruit-GFX 5x7 font from
 <https://github.com/adafruit/Adafruit-GFX-Library> (`src/glcdfont.c`).
 
 ```text

@@ -12,7 +12,14 @@ BUILD   := build
 PORT    ?= /dev/ttyACM0
 TARGET  := $(BUILD)/dso510-custom
 
-SRCS    := src/reset.S src/startup.c src/dso510.c src/rtos_time.c src/dso510_scope.c src/dso510_gui.c src/font5x7.c src/usb_serial.c src/dso510_update.c src/app_tasks.c src/main.c
+# Board/library modules live in their own directory (src/dso510/); the
+# application layer (tasks, console, test page) and the kernel glue stay in src/.
+DSO_SRCS := src/dso510/dso510.c src/dso510/scope.c src/dso510/gui.c \
+            src/dso510/font5x7.c src/dso510/update.c src/dso510/cal.c
+# Pages / shared UI state live in src/page/ (task bodies + page modules).
+PAGE_SRCS := src/page/app_debug.c src/page/app_test.c
+SRCS    := src/reset.S src/startup.c src/rtos_time.c src/usb_serial.c \
+           src/main.c $(PAGE_SRCS) $(DSO_SRCS)
 USB_SRCS := third_party/at32usb/at32f403a_407_usb.c \
             third_party/at32usb/usbd_core.c \
             third_party/at32usb/usbd_int.c \
@@ -35,7 +42,8 @@ OBJS    := $(patsubst src/%.c,$(BUILD)/%.o,$(patsubst src/%.S,$(BUILD)/%.o,$(SRC
 CFLAGS  := -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 \
            -O2 -g -Wall -Wextra -std=gnu11 \
            -ffunction-sections -fdata-sections -fno-common \
-           -I third_party/at32usb -I include -I src -DAT32F403AVGT7 \
+           -I third_party/at32usb -I include -I src -I src/dso510 -I src/page \
+           -DAT32F403AVGT7 \
            -I $(RTOS_DIR)/include -I $(RTOS_DIR)/portable/ARM_CM4F \
            -MMD -MP
 LDFLAGS := -T dso510.ld -Wl,--gc-sections -Wl,-Map=$(TARGET).map \
@@ -49,9 +57,11 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/%.o: src/%.S | $(BUILD)
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/third_party/%.o: third_party/%.c | $(BUILD)

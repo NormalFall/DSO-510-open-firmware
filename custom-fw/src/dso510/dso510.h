@@ -3,8 +3,8 @@
 
 #include <stdint.h>
 
-#include "dso510_regs.h"
-#include "dso510_gui.h"
+#include "regs.h"
+#include "gui.h"
 
 /* Convenience: clock + SysTick + UART + SPI + keys + LCD + DAC + scope. */
 void dso510_init(uint32_t uart_baud);
@@ -34,6 +34,16 @@ uint32_t flash_read_mid(void);
 
 void keys_init(void);
 int keys_scan(void);
+/* Key codes as returned by keys_scan() and printed by key_name(). */
+#define KEY_PWR   1
+#define KEY_RUN   2
+#define KEY_UP    3
+#define KEY_DOWN  4
+#define KEY_MODE  5
+#define KEY_AUTO  6
+#define KEY_RIGHT 7
+#define KEY_OK    8
+#define KEY_LEFT  9
 /* Human-readable button name for a key code: "PWR".."LEFT", "--" for 0 */
 const char *key_name(int code);
 
@@ -58,6 +68,17 @@ int dac_dma_running(void);
 void dac_software_step(void);
 
 int charger_present(void);
+
+/* ------------------------------------------------------------------ */
+/* Analog front end (input range / attenuator switch)                 */
+/* ------------------------------------------------------------------ */
+/* PC4, PE6, PE5, PE4 select the input divider, PC5 is a strap.  Without
+ * this the ADC input floats: captures are noise and no probe signal arrives.
+ * The default range comes from the stock settings page (0x08006000). */
+void frontend_init(void);
+void frontend_set_range(int range);   /* 0..9, out of range clamps to 0 */
+int frontend_range(void);             /* range currently selected */
+int frontend_saved_range(void);       /* range stored in the settings page */
 
 /* ------------------------------------------------------------------ */
 /* Battery (ADC1 channel 13 on PC3, through the on-board divider)     */
@@ -101,10 +122,10 @@ typedef enum {
 int dso510_scope_init(void);
 int dso510_scope_capture(uint8_t *buf, uint32_t count, uint32_t sample_rate);
 uint32_t dso510_scope_last_rate(void);
-uint32_t dso510_scope_find_trigger(const uint8_t *buf, uint32_t count,
-                                   uint8_t level,
-                                   dso510_trigger_edge_t edge);
-void dso510_scope_print_csv(const uint8_t *buf, uint32_t count,
-                            uint32_t sample_rate);
+uint32_t dso510_scope_find_trigger(const int16_t *buf, uint32_t count,
+                                   int16_t level, dso510_trigger_edge_t edge);
+/* CSV dump; `mv` only labels the units of the (already calibrated) samples. */
+void dso510_scope_print_csv(const int16_t *buf, uint32_t count,
+                            uint32_t sample_rate, int mv);
 
 #endif /* DSO510_H */

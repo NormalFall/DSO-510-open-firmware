@@ -13,7 +13,7 @@
  * added later without changing the API.
  */
 
-#include "dso510_regs.h"
+#include "regs.h"
 #include "dso510.h"
 
 #define SCOPE_TIMER_HZ 240000000u
@@ -132,8 +132,8 @@ uint32_t dso510_scope_last_rate(void)
   return g_scope_rate;
 }
 
-uint32_t dso510_scope_find_trigger(const uint8_t *buf, uint32_t count,
-                                   uint8_t level, dso510_trigger_edge_t edge)
+uint32_t dso510_scope_find_trigger(const int16_t *buf, uint32_t count,
+                                   int16_t level, dso510_trigger_edge_t edge)
 {
   if (buf == 0 || count < 2u) {
     return 0u;
@@ -153,24 +153,25 @@ uint32_t dso510_scope_find_trigger(const uint8_t *buf, uint32_t count,
   return 0u;
 }
 
-void dso510_scope_print_csv(const uint8_t *buf, uint32_t count,
-                            uint32_t sample_rate)
+void dso510_scope_print_csv(const int16_t *buf, uint32_t count,
+                            uint32_t sample_rate, int mv)
 {
   if (buf == 0 || count == 0u) {
     return;
   }
 
-  uint8_t min = 0xFFu;
-  uint8_t max = 0u;
-  for (uint32_t i = 0; i < count; i++) {
+  int16_t min = buf[0];
+  int16_t max = buf[0];
+  for (uint32_t i = 1; i < count; i++) {
     if (buf[i] < min) min = buf[i];
     if (buf[i] > max) max = buf[i];
   }
 
-  uart_printf("# scope count=%lu rate=%luHz min=%u max=%u\r\n",
-              (unsigned long)count, (unsigned long)sample_rate, min, max);
-  uart_puts("index,value\r\n");
+  uart_printf("# scope count=%lu rate=%luHz min=%d max=%d unit=%s\r\n",
+              (unsigned long)count, (unsigned long)sample_rate, min, max,
+              mv ? "mV" : "counts");
+  uart_printf("index,%s\r\n", mv ? "mv" : "counts");
   for (uint32_t i = 0; i < count; i++) {
-    uart_printf("%lu,%u\r\n", (unsigned long)i, buf[i]);
+    uart_printf("%lu,%d\r\n", (unsigned long)i, buf[i]);
   }
 }

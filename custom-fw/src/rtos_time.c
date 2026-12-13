@@ -14,7 +14,7 @@
 #include "task.h"
 
 #include "dso510.h"
-#include "dso510_regs.h"
+#include "regs.h"
 
 #define SYSTEM_CLOCK_HZ 240000000u
 

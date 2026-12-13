@@ -1,7 +1,7 @@
 /*
  * RTOS application tasks and shared state for the DSO-510.
  *
- * See include/dso510_rtos.h for the task layout.  Everything that touches
+ * See src/page/dso510_rtos.h for the task layout.  Everything that touches
  * hardware from task context lives here; the console command table stays in
  * main.c and only calls into this layer.
  */
@@ -12,7 +12,7 @@
 #include "task.h"
 
 #include "dso510.h"
-#include "dso510_gui.h"
+#include "gui.h"
 #include "dso510_rtos.h"
 #include "usb_serial.h"
 
@@ -39,7 +39,8 @@ static volatile int s_gui_pending;
 static QueueHandle_t s_scope_queue;
 static QueueHandle_t s_key_queue;
 
-static uint8_t s_capture_buf[APP_SCOPE_MAX_SAMPLES];
+static uint8_t s_capture_buf[APP_SCOPE_MAX_SAMPLES];   /* raw DMA target */
+static int16_t s_view_buf[APP_SCOPE_MAX_SAMPLES];      /* calibrated copy */
 static volatile int s_scope_rc;
 
 /* Survives a reset; shown as "boot N" in the GUI header. */
@@ -108,7 +109,19 @@ int app_key_receive(key_event_t *event)
 /* ------------------------------------------------------------------ */
 /* GUI task                                                           */
 /* ------------------------------------------------------------------ */
-static void draw_ui(const ui_state_t *ui)
+static void draw_header(const ui_state_t *ui)
+{
+  gui_fill_rect(0, 0, 320, 24, 0x001F);
+  gui_text(6, 4,
+           ui->screen == APP_SCREEN_TEST ? "DSO-510 TEST" : "DSO-510 RTOS",
+           0xFFFF, 0x001F, 2);
+  gui_printf(212, 8, 0xC618, 0x001F, 1, "boot %lu",
+             (unsigned long)s_boot_count);
+  gui_text(280, 8, "USB", usb_serial_connected() ? 0x07E0 : 0x4208,
+           0x001F, 1);
+}
+
+static void draw_status_page(const ui_state_t *ui)
 {
   const uint16_t bg = 0x0000;
   const uint16_t label = 0x8410;
@@ -116,14 +129,6 @@ static void draw_ui(const ui_state_t *ui)
   const uint16_t accent = 0xFFE0;
   const uint16_t good = 0x07E0;
   const uint16_t bad = 0xF800;
-
-  gui_clear(bg);
-  gui_fill_rect(0, 0, 320, 24, 0x001F);
-  gui_text(6, 4, "DSO-510 RTOS", 0xFFFF, 0x001F, 2);
-  gui_printf(212, 8, 0xC618, 0x001F, 1, "boot %lu",
-             (unsigned long)s_boot_count);
-  gui_text(280, 8, "USB", usb_serial_connected() ? 0x07E0 : 0x4208,
-           0x001F, 1);
 
   const int y = 30;
   const int dy = 20;
@@ -158,8 +163,9 @@ static void draw_ui(const ui_state_t *ui)
              (unsigned long)ui->scope.count);
 
   gui_text(rx, y + 3 * dy, "Min/Max", label, bg, 1);
-  gui_printf(rv, y + 3 * dy, value, bg, 2, "%u/%u", ui->scope.min,
-             ui->scope.max);
+  /* Scale 1: "-1500/1681 mV" at scale 2 would run off the panel. */
+  gui_printf(rv, y + 3 * dy + 4, value, bg, 1, "%d/%d %s", ui->scope.min,
+             ui->scope.max, ui->scope.mv ? "mV" : "cnt");
 
   gui_text(8, y + 4 * dy, "Batt", label, bg, 1);
   if (ui->battery_valid) {
@@ -176,14 +182,27 @@ static void draw_ui(const ui_state_t *ui)
   gui_printf(rv, y + 4 * dy, value, bg, 2, "%lu",
              (unsigned long)ui->scope.trigger);
 
-  gui_text(8, 126, "Scope capture (PB0-7, TMR4, scope task)", label, bg, 1);
+  gui_printf(8, 126, label, bg, 1, "Scope capture (PB0-7, TMR4)  [%s]",
+             ui->scope.mv ? "mV" : "raw counts");
   int py = 140;
   int ph = 240 - py - 4;
   if (ui->scope.valid) {
-    gui_plot(8, py, 304, ph, ui->scope.data, ui->scope.count, 0x07FF, bg);
+    gui_plot(8, py, 304, ph, ui->scope.data, ui->scope.count, ui->scope.min,
+             ui->scope.max, 0x07FF, bg);
   } else {
     gui_frame(8, py, 304, ph, 0x4208);
     gui_text(90, py + 40, "run: scope 512 100000", label, bg, 1);
+  }
+}
+
+static void draw_ui(const ui_state_t *ui)
+{
+  gui_clear(0x0000);
+  draw_header(ui);
+  if (ui->screen == APP_SCREEN_TEST) {
+    app_test_draw(ui);
+  } else {
+    draw_status_page(ui);
   }
 }
 
@@ -205,6 +224,11 @@ void app_gui_task(void *arg)
 
     ui->uptime_ms = millis();
     ui->charger = charger_present();
+    ui->frames++;
+    /* Display mirror of the board-level calibration (ui -> cal lock order;
+     * the calibration module never takes the ui lock, so this cannot
+     * deadlock). */
+    dso510_cal_get(&ui->cal);
 
     if ((flags & GUI_NOTIFY_REINIT) != 0u) {
       (void)lcd_init();
@@ -231,29 +255,38 @@ void app_scope_task(void *arg)
       continue;
     }
 
+    /* 1. Raw capture: the DMA writes 8-bit counts straight from the ADC bus. */
     int rc = dso510_scope_capture(s_capture_buf, req.count, req.rate);
     uint32_t rate = dso510_scope_last_rate();
-    uint32_t trigger = 0u;
-    uint8_t min = 0u;
-    uint8_t max = 0u;
 
     if (rc == 0) {
-      trigger = dso510_scope_find_trigger(s_capture_buf, req.count, 128u,
-                                          DSO510_TRIG_RISING);
-      min = 0xFFu;
-      max = 0u;
-      for (uint32_t i = 0; i < req.count; i++) {
-        if (s_capture_buf[i] < min) min = s_capture_buf[i];
-        if (s_capture_buf[i] > max) max = s_capture_buf[i];
+      /* 2. Take a calibration snapshot (lock held for the struct copy only),
+       *    then convert the buffer with the lock released. */
+      dso510_cal_t cal;
+      dso510_cal_get(&cal);
+      dso510_cal_apply(&cal, s_capture_buf, s_view_buf, req.count);
+
+      /* 3. Trigger and range on the published values: zero volts once
+       *    calibrated, mid-scale counts when not. */
+      int16_t level = cal.valid ? 0 : 128;
+      uint32_t trigger = dso510_scope_find_trigger(s_view_buf, req.count,
+                                                   level, DSO510_TRIG_RISING);
+      int16_t min = s_view_buf[0];
+      int16_t max = s_view_buf[0];
+      for (uint32_t i = 1; i < req.count; i++) {
+        if (s_view_buf[i] < min) min = s_view_buf[i];
+        if (s_view_buf[i] > max) max = s_view_buf[i];
       }
 
+      /* 4. Publish.  The ui lock is only held for the copy. */
       ui_state_t *ui = app_ui_lock();
-      memcpy(ui->scope.data, s_capture_buf, req.count);
+      memcpy(ui->scope.data, s_view_buf, req.count * sizeof(int16_t));
       ui->scope.count = req.count;
       ui->scope.rate = rate;
       ui->scope.trigger = trigger;
       ui->scope.min = min;
       ui->scope.max = max;
+      ui->scope.mv = cal.valid;
       ui->scope.valid = 1;
       app_ui_unlock();
 
@@ -323,7 +356,7 @@ void app_scope_print_csv(void)
     uart_puts("# no capture available\r\n");
     return;
   }
-  dso510_scope_print_csv(view.data, view.count, view.rate);
+  dso510_scope_print_csv(view.data, view.count, view.rate, view.mv);
 }
 
 /* ------------------------------------------------------------------ */
@@ -361,9 +394,10 @@ void app_house_task(void *arg)
 
     /* Holding any key except K1 for 3 s resets the MCU.  Hold OK through the
      * reset to keep the bootloader in IAP.  The console task prints and
-     * performs the reset so there is only one console writer. */
+     * performs the reset so there is only one console writer.  MODE+OK is the
+     * page-toggle chord, so holding that pair must not reset the device. */
     if (held_key != 0 && key_is_down(held_key)) {
-      if (held_key != 1 &&
+      if (held_key != 1 && !(key_is_down(KEY_MODE) && key_is_down(KEY_OK)) &&
           (xTaskGetTickCount() - held_since) >= pdMS_TO_TICKS(3000)) {
         key_event_t ev = {KEY_EVENT_LONG_PRESS, held_key};
         (void)xQueueSend(s_key_queue, &ev, 0);
@@ -442,7 +476,7 @@ static char task_state_char(eTaskState state)
   }
 }
 
-void app_tasks_report(void)
+void app_debug_report(void)
 {
   static TaskStatus_t status[8];
   uart_puts("task        state prio stack_free\r\n");

@@ -276,8 +276,8 @@ requested frequency; `FUN_0801B8DC` configures the DAC, DMA2 C3 and PA4.
 - That implies a 2:1 divider with a 3.3 V reference (6.6 V full scale).
   Measured on hardware the scale is ~8 % high: a fully charged pack reads raw
   ~2770, so the custom firmware uses `BATTERY_FULLSCALE_MV = 6200`
-  (`4095 * 4200 / 2770`) in `include/dso510.h`.  The `house` task samples the
-  ADC once per second (`battery_init()` / `battery_read()` in `src/dso510.c`).
+  (`4095 * 4200 / 2770`) in `src/dso510/dso510.h`.  The `house` task samples the
+  ADC once per second (`battery_init()` / `battery_read()` in `src/dso510/dso510.c`).
 
 ## 9. USB / IAP
 

@@ -8,7 +8,7 @@
  */
 
 #include "dso510.h"
-#include "dso510_update.h"
+#include "update.h"
 #include "usb_serial.h"
 
 #include <string.h>

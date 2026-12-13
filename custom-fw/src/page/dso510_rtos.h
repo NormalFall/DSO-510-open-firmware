@@ -25,6 +25,8 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
+#include "cal.h"
+
 /* Task priorities (higher number = higher priority). */
 #define APP_PRIO_CONSOLE 4
 #define APP_PRIO_SCOPE   3
@@ -42,15 +44,53 @@
 /* ------------------------------------------------------------------ */
 /* Shared UI state                                                    */
 /* ------------------------------------------------------------------ */
+/* Latest capture as published by the `scope` task, already run through the
+ * probe calibration: `data` holds probe-referred millivolts when `mv` is set,
+ * raw ADC counts otherwise. */
 typedef struct {
-  uint8_t data[APP_SCOPE_MAX_SAMPLES];
+  int16_t data[APP_SCOPE_MAX_SAMPLES];
   uint32_t count;
   uint32_t rate;
   uint32_t trigger;
-  uint8_t min;
-  uint8_t max;
+  int16_t min;
+  int16_t max;
+  int mv;      /* 1 = samples are mV, 0 = raw ADC counts */
   int valid;
 } scope_view_t;
+
+/* ------------------------------------------------------------------ */
+/* Interactive hardware test screen                                   */
+/* ------------------------------------------------------------------ */
+/* The status page is the default; `test` switches to the test page and
+ * `test exit` switches back.  The test page is driven by the physical keys
+ * (through the house task), everything it needs lives in test_state_t so the
+ * GUI can draw a snapshot under the ui lock. */
+#define APP_SCREEN_STATUS 0u
+#define APP_SCREEN_TEST   1u
+
+#define TEST_KEY_MASK (0x03FCu) /* bits 2..9 = RUN..LEFT (PWR excluded) */
+
+typedef enum {
+  TEST_CAL_IDLE = 0,   /* armed: waiting for OK */
+  TEST_CAL_RUN,        /* sweeping the front-end range and measuring */
+  TEST_CAL_DONE,       /* calibration values valid */
+  TEST_CAL_FAIL,       /* capture or sanity check failed */
+} test_cal_state_t;
+
+/* Test-page state.  The calibration *results* are not here: they live in the
+ * board-level module (src/dso510/cal.h) and are applied by the capture
+ * pipeline.  This struct only tracks the page's own state machine. */
+typedef struct {
+  uint32_t pressed_mask; /* keys pressed at least once since reset */
+  uint32_t press_count;
+  int last_key;
+
+  test_cal_state_t cal_state;
+  int cal_error;       /* last app_scope_capture() error, 0 = ok */
+  uint32_t ref_mv;     /* peak-to-peak amplitude of the cal signal (mV) */
+  int swept;           /* number of front-end ranges the last sweep tried */
+  uint32_t cal_ms;     /* millis() of the last calibration step */
+} test_state_t;
 
 typedef struct {
   uint32_t uptime_ms;
@@ -59,6 +99,8 @@ typedef struct {
   int last_key;
   int charger;
   int dma_ok;
+  uint8_t screen;      /* APP_SCREEN_STATUS or APP_SCREEN_TEST */
+  uint32_t frames;     /* GUI redraws since boot (test screen counter) */
   /* Battery, sampled once per second by the house task (ADC1 channel 13). */
   int battery_valid;
   uint16_t battery_raw;
@@ -68,6 +110,11 @@ typedef struct {
   uint32_t battery_pct;
   uint32_t battery_ms;
   scope_view_t scope;
+  /* Snapshot of the board-level calibration, refreshed by the gui task at the
+   * start of every redraw.  Display only: the authoritative state lives in
+   * src/dso510_cal.c and is written with dso510_cal_set(). */
+  dso510_cal_t cal;
+  test_state_t test;
 } ui_state_t;
 
 /* Snapshot of the last battery sample, as shown by the GUI and `battery`. */
@@ -118,6 +165,19 @@ void app_scope_view(scope_view_t *out);
 void app_scope_print_csv(void);
 void app_battery_view(battery_view_t *out);
 
-void app_tasks_report(void);   /* `tasks` console command */
+/* Interactive test screen (`test` console command). */
+void app_test_enter(void);              /* show the test page */
+void app_test_exit(void);               /* back to the status page */
+int app_test_active(void);              /* 1 while the test page is shown */
+int app_test_key(int key);              /* consume a key press, 1 = used */
+int app_test_screen_chord(int key);     /* 1 = MODE+OK page toggle */
+void app_test_reset(void);              /* clear buttons + calibration */
+void app_test_start_cal(void);          /* (re)arm the calibration wizard */
+void app_test_set_ref(uint32_t mv);     /* set/read the reference voltage */
+uint32_t app_test_ref_mv(void);
+void app_test_report(void);             /* print results on the console */
+void app_test_draw(const ui_state_t *ui); /* only the gui task calls this */
+
+void app_debug_report(void);   /* `tasks` console command */
 
 #endif /* DSO510_RTOS_H */

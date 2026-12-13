@@ -7,7 +7,7 @@
  */
 
 #include "dso510.h"
-#include "dso510_font5x7.h"
+#include "font5x7.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -159,8 +159,8 @@ void gui_bar(int x, int y, int w, int h, uint32_t value, uint32_t max,
   gui_fill_rect(x, y, fill, h, fg);
 }
 
-void gui_plot(int x, int y, int w, int h, const uint8_t *buf, uint32_t count,
-              uint16_t fg, uint16_t bg)
+void gui_plot(int x, int y, int w, int h, const int16_t *buf, uint32_t count,
+              int16_t lo, int16_t hi, uint16_t fg, uint16_t bg)
 {
   if (w <= 0 || h <= 0) {
     return;
@@ -171,6 +171,12 @@ void gui_plot(int x, int y, int w, int h, const uint8_t *buf, uint32_t count,
   if (buf == 0 || count == 0) {
     return;
   }
+  if (hi <= lo) {
+    hi = (int16_t)(lo + 1);
+  }
+
+  const int32_t span = (int32_t)hi - (int32_t)lo;
+  const int32_t rows = (int32_t)h - 1;
 
   int prev_y = -1;
   for (int px = 0; px < w; px++) {
@@ -183,14 +189,19 @@ void gui_plot(int x, int y, int w, int h, const uint8_t *buf, uint32_t count,
       i1 = count;
     }
 
-    uint8_t lo = 255u, hi = 0u;
+    int16_t vlo = buf[i0], vhi = buf[i0];
     for (uint32_t i = i0; i < i1; i++) {
-      if (buf[i] < lo) lo = buf[i];
-      if (buf[i] > hi) hi = buf[i];
+      if (buf[i] < vlo) vlo = buf[i];
+      if (buf[i] > vhi) vhi = buf[i];
     }
 
-    int y_hi = y + h - 1 - (int)((uint32_t)hi * (uint32_t)(h - 1) / 255u);
-    int y_lo = y + h - 1 - (int)((uint32_t)lo * (uint32_t)(h - 1) / 255u);
+    int32_t dhi = (int32_t)vhi - (int32_t)lo;
+    int32_t dlo = (int32_t)vlo - (int32_t)lo;
+    if (dhi < 0) dhi = 0;
+    if (dlo > span) dlo = span;
+
+    int y_hi = y + h - 1 - (int)(dhi * rows / span);
+    int y_lo = y + h - 1 - (int)(dlo * rows / span);
     if (y_hi < y + 1) y_hi = y + 1;
     if (y_lo > y + h - 2) y_lo = y + h - 2;
 
@@ -217,4 +228,9 @@ void gui_flush(void)
 {
   lcd_set_window(0, 0, GUI_WIDTH - 1, GUI_HEIGHT - 1);
   lcd_write_pixels(gui_fb, (uint32_t)GUI_WIDTH * GUI_HEIGHT);
+}
+
+const uint16_t *gui_framebuffer(void)
+{
+  return gui_fb;
 }
