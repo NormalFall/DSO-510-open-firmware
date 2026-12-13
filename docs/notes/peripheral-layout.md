@@ -117,19 +117,37 @@ XMC mux in place on a normal boot.
 
 ### Keys
 
-`timer1_cb_10ms` (`0x0802EF00`) scans nine keys and produces short/long codes:
+`timer1_cb_10ms` (`0x0802EF00`) scans nine keys and produces short/long codes.
+Physically they are eight front-panel buttons plus a three-way wheel on the top
+edge of the case (turn left, turn right, push):
 
-| Physical input | Port pin | Short code | Long code |
-| --- | --- | --- | --- |
-| K1 | PD2 | 1 | 0x0A |
-| K2 | PC9 | 2 | 0x0B |
-| K3 | PC7 | 3 | — |
-| K4 | PC8 | 4 | — |
-| K5 | PC6 | 5 | 0x0C |
-| K6 | PD13 | 6 | 0x0D |
-| K7 | PB15 | 7 | — |
-| K8 | PB14 | 8 | 0x0E |
-| K9 | PB13 | 9 | — |
+```text
+        top edge:   LEFT < ( OK ) > RIGHT
+
+        front:      +----------------+  AUTO
+                    |                |  MODE
+                    |    screen      |  UP
+                    |                |  DOWN
+                    +----------------+  RUN
+        PWR  <- bottom left of the screen (small black notch)
+```
+
+| Physical input | Label | Location | Port pin | Short code | Long code |
+| --- | --- | --- | --- | --- | --- |
+| K1 | PWR | front panel, bottom left of the screen (the small black notch) | PD2 | 1 | 0x0A |
+| K2 | RUN | front panel, bottom of the right column | PC9 | 2 | 0x0B |
+| K3 | UP | front panel, arrow up | PC7 | 3 | — |
+| K4 | DOWN | front panel, arrow down | PC8 | 4 | — |
+| K5 | MODE | front panel, middle of the right column | PC6 | 5 | 0x0C |
+| K6 | AUTO | front panel, top of the right column | PD13 | 6 | 0x0D |
+| K7 | RIGHT | top wheel, turn right | PB15 | 7 | — |
+| K8 | OK | top wheel, push | PB14 | 8 | 0x0E |
+| K9 | LEFT | top wheel, turn left | PB13 | 9 | — |
+
+The wheel is not an encoder: it is wired as three plain GPIO keys, so turning
+it produces the same debounced press events as a front-panel button.  The
+labels above are the printed legends; the custom firmware's `key_name()`
+maps the codes to those names.
 
 The debounce counters live at `0x20001EBF..0x20001EC7`; the key code tables are
 `0x080349E4` (short codes), `0x080349F8` (port bases) and `0x08034A1C`

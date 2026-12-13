@@ -68,6 +68,43 @@ The goal is to grow this into a real, open replacement for the vendor
 application (measurement UI, hardware triggering, signal-generator menus and
 settings) on top of the already-verified hardware map.
 
+## Controls
+
+The DSO-510 has nine buttons: eight on the front panel plus a three-way
+**wheel** across the top edge of the case.  The wheel turns left and right and
+can be pushed in; the firmware sees it as three ordinary keys (`LEFT`,
+`RIGHT` and `OK`), so nothing about it is special in software.
+
+```text
+        top edge:   [ LEFT < ( OK ) > RIGHT ]   <- wheel
+
+        front:      +----------------+  AUTO
+                    |                |  MODE
+                    |    screen      |  UP   ▲
+                    |                |  DOWN ▼
+                    +----------------+  RUN
+        PWR  <- power key, bottom left of the screen
+```
+
+| Key code | Label | Where | Port pin | Stock long code |
+| --- | --- | --- | --- | --- |
+| 1 | `PWR` | front panel, bottom left of the screen (the small black notch) | PD2 | 0x0A |
+| 2 | `RUN` | front panel, bottom of the right column | PC9 | 0x0B |
+| 3 | `UP` | front panel, arrow up | PC7 | – |
+| 4 | `DOWN` | front panel, arrow down | PC8 | – |
+| 5 | `MODE` | front panel, middle of the right column | PC6 | 0x0C |
+| 6 | `AUTO` | front panel, top of the right column | PD13 | 0x0D |
+| 7 | `RIGHT` | top wheel, turn right | PB15 | – |
+| 8 | `OK` | top wheel, push in | PB14 | 0x0E |
+| 9 | `LEFT` | top wheel, turn left | PB13 | – |
+
+`PWR` turns the unit off (the firmware drives the power-hold line PD3 low).
+Holding any other key for three seconds resets the MCU; holding `OK` while
+powering on is the recovery path into the vendor bootloader.  The custom
+firmware prints the button *names* (`OK`, `MODE`, ...) on the LCD and on the
+console - the mapping lives in `key_name()` in
+[`custom-fw/src/dso510.c`](custom-fw/src/dso510.c).
+
 ## Getting started
 
 The short version. Per-distro toolchain instructions and the full step-by-step

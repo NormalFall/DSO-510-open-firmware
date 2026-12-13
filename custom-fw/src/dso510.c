@@ -661,6 +661,30 @@ int key_is_down(int code)
   return 0;
 }
 
+/* Key code -> printable button name.  Short presses are 1..9:
+ *
+ *   1 PWR (PD2)    2 RUN (PC9)    3 UP (PC7)     4 DOWN (PC8)
+ *   5 MODE (PC6)   6 AUTO (PD13)  7 RIGHT (PB15) 8 OK (PB14)
+ *   9 LEFT (PB13)
+ *
+ * RIGHT/OK/LEFT are the three-way wheel on the top edge of the case; PWR is
+ * the small black notch at the bottom left of the screen and the rest are
+ * front-panel buttons.  The stock long-press codes 0x0A..0x0E only exist
+ * for K1/K2/K5/K6/K8 (PWR/RUN/MODE/AUTO/OK). */
+const char *key_name(int code)
+{
+  static const char *const names[] = {
+      "--",   "PWR", "RUN",  "UP",   "DOWN",
+      "MODE", "AUTO", "RIGHT", "OK",  "LEFT",
+      "PWR long", "RUN long", "MODE long", "AUTO long", "OK long",
+  };
+
+  if (code >= 0 && code < (int)(sizeof(names) / sizeof(names[0]))) {
+    return names[code];
+  }
+  return "?";
+}
+
 /* ------------------------------------------------------------------ */
 /* Power off                                                          */
 /* ------------------------------------------------------------------ */

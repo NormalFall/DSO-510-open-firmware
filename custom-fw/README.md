@@ -26,7 +26,7 @@ oscilloscope application.  It exercises the hardware map recovered in
 | SPI flash | W25Q64 on SPI3 (PC10/11/12, CS PD12), reads JEDEC + MID |
 | LCD | ST7789-class 320x240 panel through XMC bank1; text UI + waveform preview |
 | Backlight / PWM | best-effort copy of `FUN_08019F38` (TMR9 CH1/CH2, TMR11 CH1, TMR14 CH1) |
-| Keys | 9 keys on PB13/14/15, PC6/7/8/9, PD2/PD13; prints short-press codes 1..9 |
+| Keys | 9 keys: front panel `PWR`/`RUN`/`UP`/`DOWN`/`MODE`/`AUTO` plus the top wheel `LEFT`/`RIGHT`/`OK`, on PB13/14/15, PC6/7/8/9, PD2/PD13 |
 | Signal generator | DAC1 on PA4, TMR6 + DMA2 channel 3, 1 kHz sine |
 | Power | charger/USB detect on PA8; K1 (PD2) powers the unit off by driving PD3 low |
 | Scope | external ADC bus PB0–PB7, PB8 = TMR4_CH3 clock, DMA1 C7, software trigger |
@@ -301,7 +301,8 @@ The demo's on-screen page shows:
 - uptime
 - W25Q64 flash ID
 - charger/USB state
-- last key code
+- last key (button name: `--` before any press, then `PWR`, `RUN`, `UP`,
+  `DOWN`, `MODE`, `AUTO`, `RIGHT`, `OK`, `LEFT`)
 - battery capacity (%), pack voltage
 - DAC/DMA state
 - scope rate, sample count, min/max and trigger index
@@ -363,12 +364,36 @@ The demo image is the test harness for the library:
 - `battery` prints the raw ADC count, ADC-pin voltage, pack voltage, the pack
   range since boot, capacity estimate and charger state.
 - `lcd` re-initialises the panel and redraws the status page.
-- `keys` prints the raw state of all nine keys.
+- `keys` prints the raw state of all nine buttons (`PWR`, `RUN`, `UP`, `DOWN`,
+  `MODE`, `AUTO`, `RIGHT`, `OK`, `LEFT`).
 - `flash`, `sine on|off`, `off`, `tasks` exercise the remaining blocks.
+
+## Buttons
+
+Nine buttons, scanned as nine plain GPIO inputs (the top wheel is three keys,
+not an encoder):
+
+```text
+        top edge:   LEFT < ( OK ) > RIGHT      codes 9, 8, 7
+
+        front:      +----------------+  AUTO       code 6   PD13
+                    |                |  MODE       code 5   PC6
+                    |    screen      |  UP         code 3   PC7
+                    |                |  DOWN       code 4   PC8
+                    +----------------+  RUN        code 2   PC9
+        PWR (code 1, PD2)  bottom left of the screen
+```
+
+The stock short-press codes are 1..9; the stock long-press codes 0x0A..0x0E
+exist only for `PWR`, `RUN`, `MODE`, `AUTO` and `OK`.  `key_name()` in
+`src/dso510.c` maps a code to the printed legend (`PWR`, `RUN`, `UP`, `DOWN`,
+`MODE`, `AUTO`, `RIGHT`, `OK`, `LEFT`, or `--` before the first press) and the
+updater/housekeeping code keeps using the numeric codes internally.
 
 ## Power off
 
-Press **K1** (the power button, PD2) once.  The firmware turns off the PWM
+Press **PWR** (K1, the small black notch at the bottom left of the screen,
+PD2) once.  The firmware turns off the PWM
 outputs, blanks the LCD, stops the DAC, and drives **PD3** low.  PD3 is the
 power-hold / system-enable line: the stock `shutdown_or_poweroff()` at
 `0x0801B806` clears it and then halts.
@@ -462,7 +487,7 @@ help        command list
 info        uptime, last key, charger, battery, DMA, heap state
 tasks       FreeRTOS task table (state/prio/stack high-water)
 flash       read W25Q64 JEDEC/MID
-keys        raw state of keys 1..9
+keys        raw state of each button (PWR..LEFT)
 lcd         re-init LCD and redraw the status page
 update      stage and program a new app image (used by tools/update.py)
 sine on     start DAC sine

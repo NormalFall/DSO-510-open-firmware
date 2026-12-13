@@ -213,8 +213,16 @@ hard that the power button does not respond; then disconnect battery/USB).
     0xAB (release power-down), 0x66 (enable reset), 0x99 (reset).
 - External ADC: 3PA1030 parallel data PB0–PB7, sample clock PB8 (TMR4_CH3),
   trigger PA0 (EXINT0).
-- Keys: K1 PD2, K2 PC9, K3 PC7, K4 PC8, K5 PC6, K6 PD13, K7 PB15, K8 PB14,
-  K9 PB13.  Codes 1..9; long press 0x0A..0x0E.
+- Keys: K1 PD2 (PWR), K2 PC9 (RUN), K3 PC7 (UP), K4 PC8 (DOWN),
+  K5 PC6 (MODE), K6 PD13 (AUTO), K7 PB15 (RIGHT), K8 PB14 (OK),
+  K9 PB13 (LEFT).  Codes 1..9; long press 0x0A..0x0E.
+  `PWR` (the small black notch at the bottom left of the screen) and
+  `RUN`/`UP`/`DOWN`/`MODE`/`AUTO` are front-panel buttons; `LEFT`,
+  `RIGHT` and `OK` are the three-way wheel on the top edge (turn left, turn
+  right, push) and are **not** an encoder - they are scanned as three ordinary
+  GPIO keys, so a wheel move produces a normal press event.  The printed names
+  come from `key_name()` in `src/dso510.c` (used by the LCD, `info`, `keys`,
+  `selftest` and the console key events).
 - Battery sense: **ADC1 channel 13 on PC3** (12-bit, 3.3 V ref on VDDA,
   ADCDIV = 2 -> 20 MHz ADC clock).  One conversion, OSN1 = channel 13,
   ordinary group, software trigger; the stock `FUN_08009408` uses the same

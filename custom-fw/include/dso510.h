@@ -34,6 +34,8 @@ uint32_t flash_read_mid(void);
 
 void keys_init(void);
 int keys_scan(void);
+/* Human-readable button name for a key code: "PWR".."LEFT", "--" for 0 */
+const char *key_name(int code);
 
 int lcd_init(void);
 void lcd_set_window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);

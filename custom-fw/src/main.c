@@ -55,7 +55,7 @@ static void print_help(void)
   uart_puts("  info        uptime, key, charger, battery, DMA, heap state\r\n");
   uart_puts("  tasks       FreeRTOS task table\r\n");
   uart_puts("  flash       read W25Q64 JEDEC/MID\r\n");
-  uart_puts("  keys        raw state of keys 1..9\r\n");
+  uart_puts("  keys        raw state of each button (PWR, RUN, UP, ...)\r\n");
   uart_puts("  lcd         re-init LCD and redraw the status page\r\n");
   uart_puts("  sine on     start DAC sine\r\n");
   uart_puts("  sine off    stop DAC sine\r\n");
@@ -264,7 +264,7 @@ static void handle_command(const char *cmd)
 
     uart_printf("uptime   : %lu ms\r\n", (unsigned long)uptime);
     uart_printf("tick     : %lu\r\n", (unsigned long)xTaskGetTickCount());
-    uart_printf("last key : %d\r\n", last_key);
+    uart_printf("last key : %s\r\n", key_name(last_key));
     uart_printf("charger  : %d\r\n", charger_present());
     {
       battery_view_t b;
@@ -295,9 +295,9 @@ static void handle_command(const char *cmd)
     uart_printf("MID/Dev  : 0x%04lX\r\n", (unsigned long)mid);
     app_ui_refresh();
   } else if (strcmp(cmd, "keys") == 0) {
-    uart_puts("keys 1..9:");
+    uart_puts("keys:");
     for (int i = 1; i <= 9; i++) {
-      uart_printf(" %d=%d", i, key_is_down(i));
+      uart_printf(" %s=%d", key_name(i), key_is_down(i));
     }
     uart_puts("\r\n");
   } else if (strcmp(cmd, "lcd") == 0) {
@@ -339,7 +339,9 @@ static void handle_command(const char *cmd)
     uart_printf("  batt table  : %s\r\n",
                 battery_selftest() == 0 ? "PASS" : "FAIL");
     uart_printf("  keys        :");
-    for (int i = 1; i <= 9; i++) uart_printf(" %d=%d", i, key_is_down(i));
+    for (int i = 1; i <= 9; i++) {
+      uart_printf(" %s=%d", key_name(i), key_is_down(i));
+    }
     uart_puts("\r\n");
 
     int rc = app_scope_capture(256u, 100000u, 5000u);
@@ -445,16 +447,16 @@ void app_console_task(void *arg)
     while (app_key_receive(&ev)) {
       switch (ev.kind) {
       case KEY_EVENT_PRESS:
-        uart_printf("\r\nKEY %d  (t=%lu ms)\r\n> ", ev.key,
+        uart_printf("\r\nKEY %s  (t=%lu ms)\r\n> ", key_name(ev.key),
                     (unsigned long)millis());
         break;
       case KEY_EVENT_LONG_PRESS:
-        uart_printf("\r\nLong press on key %d -> reset\r\n", ev.key);
+        uart_printf("\r\nLong press on %s -> reset\r\n", key_name(ev.key));
         delay_ms(50);
         system_reset();
         break;
       case KEY_EVENT_POWER_OFF:
-        uart_printf("\r\nK%d pressed -> power off\r\n", ev.key);
+        uart_printf("\r\n%s pressed -> power off\r\n", key_name(ev.key));
         power_off();
         break;
       default:

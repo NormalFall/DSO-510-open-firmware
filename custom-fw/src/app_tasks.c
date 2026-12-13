@@ -140,7 +140,7 @@ static void draw_ui(const ui_state_t *ui)
              ui->charger ? "yes" : "no");
 
   gui_text(8, y + 3 * dy, "Key", label, bg, 1);
-  gui_printf(80, y + 3 * dy, accent, bg, 2, "%d", ui->last_key);
+  gui_printf(80, y + 3 * dy, accent, bg, 2, "%s", key_name(ui->last_key));
 
   const int rx = 168;
   const int rv = 232;
