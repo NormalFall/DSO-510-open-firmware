@@ -23,6 +23,7 @@ extern void delay_ms(uint32_t ms);
 #define USB_NVIC_ISER0  (*(volatile uint32_t *)0xE000E100u)
 #define USB_NVIC_ICER0  (*(volatile uint32_t *)0xE000E180u)
 #define USB_NVIC_ICPR0  (*(volatile uint32_t *)0xE000E280u)
+#define USB_NVIC_IPR20  (*(volatile uint8_t  *)0xE000E414u) /* IRQ 20 */
 
 #define USB_ACC_CTRL1   (*(volatile uint32_t *)0x40015804u)
 #define USB_ACC_C1      (*(volatile uint32_t *)0x4001580Cu)
@@ -113,6 +114,11 @@ void usb_serial_init(void)
    * host sees a new device after a soft reset. */
   USB_NVIC_ICER0 = (1u << 20);
   USB_NVIC_ICPR0 = (1u << 20);
+
+  /* Priority 6: numerically below configMAX_SYSCALL_INTERRUPT_PRIORITY (5),
+   * so the handler is masked by FreeRTOS critical sections.  It only pushes
+   * bytes into the CDC rings and never calls a kernel API. */
+  USB_NVIC_IPR20 = (uint8_t)(6u << 4);
 
   usbd_core_init(&usb_core_dev, USB, &cdc_class_handler, &cdc_desc_handler, 0);
   usbd_disconnect(&usb_core_dev);

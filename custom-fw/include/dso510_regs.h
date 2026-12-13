@@ -199,6 +199,9 @@ typedef struct {
 #define DAC_CTRL_D1TRGEN   (1u << 2)
 #define DAC_CTRL_D1DMAEN   (1u << 12)
 
+/* TMR IDEN: overflow (update) DMA request enable, bit 8 in the SVD. */
+#define TMR_IDEN_OVFDEN    (1u << 8)
+
 /* ------------------------------------------------------------------ */
 /* TMR6                                                               */
 /* ------------------------------------------------------------------ */

@@ -4,7 +4,7 @@ This repository reverse-engineers the FNIRSI DSO-510 handheld oscilloscope
 (AT32F403AVGT7) and provides:
 
 - recovered memory, GPIO and peripheral maps;
-- a reusable bare-metal library and demo firmware in `custom-fw/`;
+- a reusable board library and a FreeRTOS-based demo firmware in `custom-fw/`;
 - a USB CDC console and an in-app firmware updater designed for fast,
   scriptable development.
 
@@ -66,6 +66,8 @@ W25Q64, and programs only the application region.  See
 
 ## Licensing
 
-The custom firmware is provided as-is.  The bundled 5×7 font is BSD-licensed
-(Adafruit-GFX); the AT32 USB device library is BSD-3-Clause and the CMSIS
-headers are Apache-2.0.  See `custom-fw/THIRD_PARTY.md`.
+The custom firmware is provided as-is.  It links FreeRTOS-Kernel
+(MIT-licensed, vendored in `custom-fw/third_party/freertos/`), the bundled 5×7
+font is BSD-licensed (Adafruit-GFX), the AT32 USB device library is
+BSD-3-Clause and the CMSIS headers are Apache-2.0.  See
+`custom-fw/THIRD_PARTY.md`.

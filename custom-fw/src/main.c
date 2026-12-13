@@ -1,20 +1,27 @@
 /*
- * DSO-510 custom firmware - peripheral explorer with serial console.
+ * DSO-510 custom firmware - RTOS console entry point.
  *
- * Boots through the vendor IAP loader and demonstrates the recovered map:
- *   - 240 MHz clock tree
- *   - USART1 console on PA9 (TX) / PA10 (RX), 115200 8N1
- *   - W25Q64 JEDEC ID over SPI3
- *   - ST7789-class LCD over XMC bank1 (colour bars + status strip)
- *   - nine keys (press codes 1..9)
- *   - DAC1 sine wave on PA4 via TMR6 + DMA2 channel 3
- *   - charger/USB detect on PA8
+ * Board bring-up runs before the scheduler starts (exactly like the
+ * bare-metal build); after that the firmware is split into FreeRTOS tasks:
  *
- * Console commands: help, info, flash, keys, lcd, sine on|off, off, iap.
+ *   console  prio 4  USB CDC / USART1 command line + in-app updater
+ *   scope    prio 3  TMR4 + DMA1 channel 7 capture engine
+ *   house    prio 2  key scan, long press, DAC supervision
+ *   gui      prio 1  ST7789 framebuffer redraw
+ *
+ * The console is the only writer to the serial ports, so the other tasks post
+ * events (keys) or state (scope results, GUI dirty flags) instead of printing.
+ *
+ * Console commands: help, info, flash, keys, lcd, sine on|off, buzzer off,
+ * scope, selftest, tasks, off, iap hold, iapflag, dump, locktest, update.
  */
+
+#include "FreeRTOS.h"
+#include "task.h"
 
 #include "dso510_regs.h"
 #include "dso510.h"
+#include "dso510_rtos.h"
 #include "usb_serial.h"
 #include "dso510_update.h"
 
@@ -22,35 +29,20 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int g_last_key;
-static int g_dma_ok = -1;
-static uint32_t g_flash_id;
-static uint32_t g_flash_mid;
-static uint8_t scope_buf[1024];
-static uint32_t g_scope_len;
-static uint32_t g_scope_rate;
-static uint32_t g_scope_trig;
-static uint8_t g_scope_min;
-static uint8_t g_scope_max;
-static int g_ui_dirty = 1;
-
-__attribute__((section(".noinit"))) static volatile uint32_t g_boot_magic;
-__attribute__((section(".noinit"))) static volatile uint32_t g_boot_count;
-
 static void banner(void)
 {
   uart_puts("\n\n");
   uart_puts("========================================\n");
-  uart_puts(" DSO-510 custom firmware (RE build)\n");
+  uart_puts(" DSO-510 custom firmware (FreeRTOS)\n");
   uart_puts(" AT32F403AVGT7 @ 240 MHz\n");
   uart_puts("========================================\n");
   uart_puts(" clocks : HEXT 8 MHz -> PLL 240 MHz\n");
   uart_puts("          AHB 240, APB1/2 120 MHz\n");
+  uart_puts(" kernel : FreeRTOS 11, 1 kHz tick, ");
+  uart_printf("%u Hz\n", (unsigned)configTICK_RATE_HZ);
   uart_puts(" uart   : USART1 PA9 TX / PA10 RX, 115200 8N1\n");
   uart_puts(" flash  : W25Q64 on SPI3, CS PD12\n");
   uart_puts(" lcd    : XMC bank1, cmd 0x6001FFFE, data 0x60020000\n");
-  uart_puts(" keys   : PB13/14/15, PC6/7/8/9, PD2/PD13\n");
-  uart_puts(" dac    : PA4, TMR6 + DMA2 C3\n");
   uart_puts("========================================\n");
   uart_puts("type 'help' for commands\n");
 }
@@ -59,7 +51,8 @@ static void print_help(void)
 {
   uart_puts("commands:\r\n");
   uart_puts("  help        this text\r\n");
-  uart_puts("  info        uptime, key, charger, DMA state\r\n");
+  uart_puts("  info        uptime, key, charger, DMA, heap state\r\n");
+  uart_puts("  tasks       FreeRTOS task table\r\n");
   uart_puts("  flash       read W25Q64 JEDEC/MID\r\n");
   uart_puts("  keys        raw state of keys 1..9\r\n");
   uart_puts("  lcd         re-init LCD and redraw the status page\r\n");
@@ -72,77 +65,81 @@ static void print_help(void)
   uart_puts("  iap hold    reset and wait for OK-held (physical key)\r\n");
   uart_puts("  iapflag     show the bootloader upgrade flag\r\n");
   uart_puts("  dump [a] [n] hex dump internal flash (default 08000000 7000)\r\n");
+  uart_puts("  dacdbg      dump TMR6/DAC/DMA2 registers (diagnostic)\r\n");
+  uart_puts("  dacrate     measure the DAC DMA request rate (want ~100 kHz)\r\n");
   uart_puts("  locktest    verify PD13 GPIO write-protect lock\r\n");
   uart_puts("  update <len> <crc32>  stage and program a new app image\r\n");
 }
 
-static void draw_ui(void)
+/* ------------------------------------------------------------------ */
+/* DAC/DMA diagnostics                                                */
+/* ------------------------------------------------------------------ */
+static void cmd_dacdbg(void)
 {
-  const uint16_t bg = 0x0000;
-  const uint16_t label = 0x8410;
-  const uint16_t value = 0xFFFF;
-  const uint16_t accent = 0xFFE0;
-  const uint16_t good = 0x07E0;
-  const uint16_t bad = 0xF800;
+  DMA_Channel_Type *ch = DMA_CH(DMA2_BASE, 3);
 
-  gui_clear(bg);
-  gui_fill_rect(0, 0, 320, 24, 0x001F);
-  gui_text(6, 4, "DSO-510 RE", 0xFFFF, 0x001F, 2);
-  gui_printf(200, 8, 0xC618, 0x001F, 1, "boot %lu",
-             (unsigned long)g_boot_count);
-  gui_text(270, 8, "USB", usb_serial_connected() ? 0x07E0 : 0x4208,
-           0x001F, 1);
+  dac_init();
+  dac_start();
+  delay_ms(20);
 
-  const int y = 30;
-  const int dy = 20;
+  uint32_t ctrl1 = TMR6->ctrl1, ctrl2 = TMR6->ctrl2, iden = TMR6->iden;
+  uint32_t div = TMR6->div, pr = TMR6->pr;
+  uint32_t cval_a = TMR6->cval;
+  uint32_t dacctrl = DAC->ctrl;
+  uint32_t c3 = ch->ctrl, dt_a = ch->dtcnt;
+  uint32_t pa = ch->paddr, ma = ch->maddr;
+  uint32_t sts = DMA_STS(DMA2_BASE);
+  uint32_t sel0 = DMA_SRC_SEL0(DMA2_BASE), sel1 = DMA_SRC_SEL1(DMA2_BASE);
 
-  gui_text(8, y, "Uptime", label, bg, 1);
-  gui_printf(80, y, value, bg, 2, "%lu s",
-             (unsigned long)(millis() / 1000u));
+  delay_ms(5);
+  uint32_t cval_b = TMR6->cval, dt_b = ch->dtcnt;
+  delay_ms(5);
+  uint32_t cval_c = TMR6->cval, dt_c = ch->dtcnt;
 
-  gui_text(8, y + dy, "Flash", label, bg, 1);
-  gui_printf(80, y + dy, value, bg, 2, "%06lX", (unsigned long)g_flash_id);
+  uart_printf("tmr6 ctrl1=%08lX ctrl2=%08lX iden=%08lX div=%lu pr=%lu\r\n",
+              (unsigned long)ctrl1, (unsigned long)ctrl2,
+              (unsigned long)iden, (unsigned long)div, (unsigned long)pr);
+  uart_printf("tmr6 cval=%lu %lu %lu (should count up)\r\n",
+              (unsigned long)cval_a, (unsigned long)cval_b,
+              (unsigned long)cval_c);
+  uart_printf("dac  ctrl=%08lX (want D1EN|TRGEN|DMAEN)\r\n",
+              (unsigned long)dacctrl);
+  uart_printf("dma2 c3ctrl=%08lX dtcnt=%lu %lu %lu\r\n",
+              (unsigned long)c3, (unsigned long)dt_a, (unsigned long)dt_b,
+              (unsigned long)dt_c);
+  uart_printf("dma2 c3paddr=%08lX c3maddr=%08lX\r\n",
+              (unsigned long)pa, (unsigned long)ma);
+  uart_printf("dma2 sts=%08lX sel0=%08lX sel1=%08lX\r\n",
+              (unsigned long)sts, (unsigned long)sel0, (unsigned long)sel1);
+}
 
-  gui_text(8, y + 2 * dy, "Charger", label, bg, 1);
-  int chg = charger_present();
-  gui_printf(80, y + 2 * dy, chg ? good : bad, bg, 2, "%s",
-             chg ? "yes" : "no");
+static void cmd_dacrate(void)
+{
+  DMA_Channel_Type *ch = DMA_CH(DMA2_BASE, 3);
 
-  gui_text(8, y + 3 * dy, "Key", label, bg, 1);
-  gui_printf(80, y + 3 * dy, accent, bg, 2, "%d", g_last_key);
+  dac_init();
+  dac_start();
+  delay_ms(5);
 
-  const int rx = 168;
-  const int rv = 232;
-
-  gui_text(rx, y, "DMA", label, bg, 1);
-  gui_printf(rv, y, g_dma_ok > 0 ? good : accent, bg, 2, "%s",
-             g_dma_ok > 0 ? "run" : (g_dma_ok == 0 ? "sw" : "?"));
-
-  gui_text(rx, y + dy, "Rate", label, bg, 1);
-  gui_printf(rv, y + dy, value, bg, 2, "%lu kHz",
-             (unsigned long)(g_scope_rate / 1000u));
-
-  gui_text(rx, y + 2 * dy, "Samples", label, bg, 1);
-  gui_printf(rv, y + 2 * dy, value, bg, 2, "%lu",
-             (unsigned long)g_scope_len);
-
-  gui_text(rx, y + 3 * dy, "Min/Max", label, bg, 1);
-  gui_printf(rv, y + 3 * dy, value, bg, 2, "%u/%u", g_scope_min, g_scope_max);
-
-  gui_text(8, y + 4 * dy, "Trig", label, bg, 1);
-  gui_printf(80, y + 4 * dy, value, bg, 2, "%lu",
-             (unsigned long)g_scope_trig);
-  gui_text(168, y + 4 * dy, "serial: help / scope", label, bg, 1);
-
-  gui_text(8, 126, "Scope capture (PB0-7, TMR4)", label, bg, 1);
-  int py = 140;
-  int ph = 240 - py - 4;
-  if (g_scope_len > 0u) {
-    gui_plot(8, py, 304, ph, scope_buf, g_scope_len, 0x07FF, bg);
-  } else {
-    gui_frame(8, py, 304, ph, 0x4208);
-    gui_text(90, py + 40, "run: scope 512 100000", label, bg, 1);
+  /* One-shot 64K transfer: time how long the DAC requests take. */
+  ch->ctrl = 0;
+  ch->dtcnt = 0xFFFFu;
+  ch->ctrl = 0x0691u; /* 0x06B1 without loop mode */
+  uint32_t t0 = millis();
+  while ((ch->dtcnt & 0xFFFFu) != 0u) {
+    if ((millis() - t0) > 3000u) {
+      break;
+    }
   }
+  uint32_t elapsed = millis() - t0;
+  uint32_t done = 0xFFFFu - (ch->dtcnt & 0xFFFFu);
+
+  dac_init(); /* back to the circular 100-sample configuration */
+  dac_start();
+
+  uart_printf("dacrate: %lu transfers in %lu ms -> %lu Hz request rate\r\n",
+              (unsigned long)done, (unsigned long)elapsed,
+              (unsigned long)(elapsed ? (done * 1000u / elapsed) : 0u));
 }
 
 static void dump_region(uint32_t address, uint32_t length)
@@ -187,22 +184,80 @@ static void dump_region(uint32_t address, uint32_t length)
   uart_puts("# end\r\n");
 }
 
+/* ------------------------------------------------------------------ */
+/* Scope command helpers                                              */
+/* ------------------------------------------------------------------ */
+static void cmd_scope(const char *args)
+{
+  uint32_t count = 512u;
+  uint32_t rate = 100000u;
+
+  const char *p = args;
+  while (*p == ' ') p++;
+  if (*p) {
+    char *end = (char *)p;
+    count = (uint32_t)strtoul(end, &end, 0);
+    p = end;
+    while (*p == ' ') p++;
+    if (*p) {
+      rate = (uint32_t)strtoul(p, &end, 0);
+    }
+  }
+
+  int rc = app_scope_capture(count, rate, 5000u);
+  if (rc == -2) {
+    uart_puts("scope: capture task busy\r\n");
+    return;
+  }
+  if (rc == -3) {
+    uart_puts("scope: capture timeout\r\n");
+    return;
+  }
+  if (rc != 0) {
+    uart_puts("scope capture failed (timeout)\r\n");
+    return;
+  }
+
+  scope_view_t view;
+  app_scope_view(&view);
+  uart_printf("# capture ok count=%lu rate=%luHz trigger=%lu\r\n",
+              (unsigned long)view.count, (unsigned long)view.rate,
+              (unsigned long)view.trigger);
+  app_scope_print_csv();
+}
+
 static void handle_command(const char *cmd)
 {
   if (strcmp(cmd, "help") == 0) {
     print_help();
   } else if (strcmp(cmd, "info") == 0) {
-    uart_printf("uptime   : %lu ms\r\n", (unsigned long)millis());
-    uart_printf("last key : %d\r\n", g_last_key);
+    ui_state_t *ui = app_ui_lock();
+    uint32_t uptime = millis();
+    int last_key = ui->last_key;
+    int dma_ok = ui->dma_ok;
+    app_ui_unlock();
+
+    uart_printf("uptime   : %lu ms\r\n", (unsigned long)uptime);
+    uart_printf("tick     : %lu\r\n", (unsigned long)xTaskGetTickCount());
+    uart_printf("last key : %d\r\n", last_key);
     uart_printf("charger  : %d\r\n", charger_present());
     uart_printf("dma      : %s\r\n",
-                g_dma_ok > 0 ? "running" : (g_dma_ok == 0 ? "software" : "?"));
+                dma_ok > 0 ? "running" : (dma_ok == 0 ? "software" : "?"));
+    uart_printf("heap     : %lu free, %lu min ever\r\n",
+                (unsigned long)xPortGetFreeHeapSize(),
+                (unsigned long)xPortGetMinimumEverFreeHeapSize());
+  } else if (strcmp(cmd, "tasks") == 0) {
+    app_tasks_report();
   } else if (strcmp(cmd, "flash") == 0) {
-    g_flash_id = flash_read_jedec_id();
-    g_flash_mid = flash_read_mid();
-    uart_printf("JEDEC ID : 0x%06lX\r\n", (unsigned long)g_flash_id);
-    uart_printf("MID/Dev  : 0x%04lX\r\n", (unsigned long)g_flash_mid);
-    g_ui_dirty = 1;
+    uint32_t id = flash_read_jedec_id();
+    uint32_t mid = flash_read_mid();
+    ui_state_t *ui = app_ui_lock();
+    ui->flash_id = id;
+    ui->flash_mid = mid;
+    app_ui_unlock();
+    uart_printf("JEDEC ID : 0x%06lX\r\n", (unsigned long)id);
+    uart_printf("MID/Dev  : 0x%04lX\r\n", (unsigned long)mid);
+    app_ui_refresh();
   } else if (strcmp(cmd, "keys") == 0) {
     uart_puts("keys 1..9:");
     for (int i = 1; i <= 9; i++) {
@@ -210,10 +265,8 @@ static void handle_command(const char *cmd)
     }
     uart_puts("\r\n");
   } else if (strcmp(cmd, "lcd") == 0) {
-    (void)lcd_init();
-    gui_init();
-    g_ui_dirty = 1;
-    uart_puts("LCD re-initialised\r\n");
+    app_ui_reinit_lcd();
+    uart_puts("LCD re-initialised by the GUI task\r\n");
   } else if (strcmp(cmd, "sine on") == 0) {
     dac_init();
     dac_start();
@@ -225,42 +278,7 @@ static void handle_command(const char *cmd)
     buzzer_off();
     uart_puts("buzzer off\r\n");
   } else if (strncmp(cmd, "scope", 5) == 0) {
-    uint32_t count = 512u;
-    uint32_t rate = 100000u;
-    char *p = (char *)(cmd + 5);
-    while (*p == ' ') p++;
-    if (*p) {
-      count = (uint32_t)strtoul(p, &p, 0);
-      while (*p == ' ') p++;
-      if (*p) {
-        rate = (uint32_t)strtoul(p, &p, 0);
-      }
-    }
-    if (count < 2u) count = 2u;
-    if (count > sizeof(scope_buf)) count = sizeof(scope_buf);
-
-    int rc = dso510_scope_capture(scope_buf, count, rate);
-    if (rc != 0) {
-      uart_printf("scope capture failed (timeout)\r\n");
-    } else {
-      uint32_t actual = dso510_scope_last_rate();
-      uint32_t trig = dso510_scope_find_trigger(scope_buf, count, 128u,
-                                                DSO510_TRIG_RISING);
-      g_scope_len = count;
-      g_scope_rate = actual;
-      g_scope_trig = trig;
-      g_scope_min = 255u;
-      g_scope_max = 0u;
-      for (uint32_t i = 0; i < count; i++) {
-        if (scope_buf[i] < g_scope_min) g_scope_min = scope_buf[i];
-        if (scope_buf[i] > g_scope_max) g_scope_max = scope_buf[i];
-      }
-      g_ui_dirty = 1;
-      uart_printf("# capture ok count=%lu rate=%luHz trigger=%lu\r\n",
-                  (unsigned long)count, (unsigned long)actual,
-                  (unsigned long)trig);
-      dso510_scope_print_csv(scope_buf, count, actual);
-    }
+    cmd_scope(cmd + 5);
   } else if (strcmp(cmd, "selftest") == 0) {
     uart_puts("selftest:\r\n");
     uart_printf("  clock       : %s (uptime %lu ms)\r\n",
@@ -273,27 +291,24 @@ static void handle_command(const char *cmd)
     uart_printf("  keys        :");
     for (int i = 1; i <= 9; i++) uart_printf(" %d=%d", i, key_is_down(i));
     uart_puts("\r\n");
-    int rc = dso510_scope_capture(scope_buf, 256u, 100000u);
+
+    int rc = app_scope_capture(256u, 100000u, 5000u);
     if (rc == 0) {
-      uint8_t min = 0xFF, max = 0;
-      for (int i = 0; i < 256; i++) {
-        if (scope_buf[i] < min) min = scope_buf[i];
-        if (scope_buf[i] > max) max = scope_buf[i];
-      }
-      g_scope_len = 256u;
-      g_scope_rate = dso510_scope_last_rate();
-      g_scope_min = min;
-      g_scope_max = max;
-      g_scope_trig = dso510_scope_find_trigger(scope_buf, 256u, 128u,
-                                               DSO510_TRIG_RISING);
-      g_ui_dirty = 1;
+      scope_view_t view;
+      app_scope_view(&view);
       uart_printf("  scope       : PASS (min=%u max=%u rate=%luHz)\r\n",
-                  min, max, (unsigned long)dso510_scope_last_rate());
+                  view.min, view.max, (unsigned long)view.rate);
     } else {
-      uart_puts("  scope       : FAIL (timeout)\r\n");
+      uart_printf("  scope       : FAIL (rc=%d)\r\n", rc);
     }
+
+    ui_state_t *ui = app_ui_lock();
+    int dma_ok = ui->dma_ok;
+    app_ui_unlock();
     uart_printf("  dac dma     : %s\r\n",
-                g_dma_ok > 0 ? "running" : "software/unknown");
+                dma_ok > 0 ? "running" : "software/unknown");
+    uart_printf("  heap        : %lu free\r\n",
+                (unsigned long)xPortGetFreeHeapSize());
   } else if (strncmp(cmd, "update", 6) == 0) {
     uint32_t length = 0;
     uint32_t crc = 0;
@@ -317,6 +332,10 @@ static void handle_command(const char *cmd)
                 (unsigned long)GPIOD->cfghr,
                 (unsigned long)GPIOD->idt,
                 (unsigned long)GPIOD->wpr);
+  } else if (strcmp(cmd, "dacdbg") == 0) {
+    cmd_dacdbg();
+  } else if (strcmp(cmd, "dacrate") == 0) {
+    cmd_dacrate();
   } else if (strncmp(cmd, "dump", 4) == 0) {
     uint32_t address = 0x08000000u;
     uint32_t length = 0x7000u;
@@ -352,65 +371,47 @@ static void handle_command(const char *cmd)
   }
 }
 
-int main(void)
+/* ------------------------------------------------------------------ */
+/* Console task                                                       */
+/* ------------------------------------------------------------------ */
+void app_console_task(void *arg)
 {
-  uint32_t last_key_ms = 0;
-  uint32_t last_ui_ms = 0;
-  uint32_t held_since = 0;
-  int held_key = 0;
+  (void)arg;
   char line[80];
   unsigned line_len = 0;
 
-  if (g_boot_magic != 0x424F4F54u) {
-    g_boot_magic = 0x424F4F54u;
-    g_boot_count = 0;
-  }
-  g_boot_count++;
-
-  clock_init();
-  systick_init();
-  usb_serial_init();
-  uart1_init(115200);
-
-  banner();
-  uart_puts("> ");
-
-  spi3_init();
-  w25q_reset();
-  g_flash_id = flash_read_jedec_id();
-  g_flash_mid = flash_read_mid();
-  uart_printf("JEDEC ID : 0x%06lX\r\n", (unsigned long)g_flash_id);
-  uart_printf("MID/Dev  : 0x%04lX\r\n", (unsigned long)g_flash_mid);
-  uart_puts("> ");
-
-  keys_init();
-
-  backlight_init();
-  uart_puts("LCD init...\r\n");
-  (void)lcd_init();
-  gui_init();
-  uart_puts("LCD init done\r\n");
-
-  dac_init();
-  dac_start();
-  uart_puts("DAC/TMR6/DMA2 started (1 kHz sine on PA4)\r\n");
-  dso510_scope_init();
-  uart_puts("scope front end ready (PB0-7 data, PB8 clock)\r\n");
-  uart_puts("> ");
-  draw_ui();
-  gui_flush();
-
-  while (1) {
-    uint32_t now = millis();
-
+  for (;;) {
     usb_serial_poll();
 
+    /* Firmware update: the receive loop must stay tight so the CDC ring never
+     * overruns.  This is the same busy phase the bare-metal build had; the
+     * GUI and key tasks simply do not run until the new image is booted. */
     if (dso510_update_active()) {
       dso510_update_poll();
       continue;
     }
 
-    /* Serial console. */
+    key_event_t ev;
+    while (app_key_receive(&ev)) {
+      switch (ev.kind) {
+      case KEY_EVENT_PRESS:
+        uart_printf("\r\nKEY %d  (t=%lu ms)\r\n> ", ev.key,
+                    (unsigned long)millis());
+        break;
+      case KEY_EVENT_LONG_PRESS:
+        uart_printf("\r\nLong press on key %d -> reset\r\n", ev.key);
+        delay_ms(50);
+        system_reset();
+        break;
+      case KEY_EVENT_POWER_OFF:
+        uart_printf("\r\nK%d pressed -> power off\r\n", ev.key);
+        power_off();
+        break;
+      default:
+        break;
+      }
+    }
+
     int ch = uart_getc();
     if (ch >= 0) {
       if (ch == '\r' || ch == '\n') {
@@ -436,56 +437,85 @@ int main(void)
       }
     }
 
-    /* 10 ms housekeeping: keys, LCD status, DAC fallback. */
-    if (now - last_key_ms >= 10u) {
-      last_key_ms = now;
-      int key = keys_scan();
-      if (key) {
-        g_last_key = key;
-        g_ui_dirty = 1;
-        held_key = key;
-        held_since = now;
-        uart_printf("\r\nKEY %d  (t=%lu ms)\r\n> ", key, (unsigned long)now);
-        if (key == 1) {
-          uart_puts("K1 pressed -> power off\r\n");
-          power_off();
-        }
-      }
+    /* 1 kHz tick: poll USB once per tick, which keeps the CDC console
+     * responsive while leaving the CPU to the other tasks. */
+    vTaskDelay(1);
+  }
+}
 
-      /* Holding any key except K1 for 3 s resets the MCU.  Hold the IAP/OK
-       * button through the reset to keep the bootloader in IAP. */
-      if (held_key && key_is_down(held_key)) {
-        if (held_key != 1 && (now - held_since) >= 3000u) {
-          uart_puts("\r\nLong press -> reset\r\n");
-          delay_ms(50);
-          system_reset();
-        }
-      } else {
-        held_key = 0;
-      }
-
-      if (g_dma_ok < 0) {
-        if (now >= 100u) {
-          g_dma_ok = dac_dma_running();
-          g_ui_dirty = 1;
-          uart_printf("\r\nDMA2 C3  : %s\r\n> ",
-                      g_dma_ok ? "running" : "not running");
-          if (!g_dma_ok) {
-            uart_puts("falling back to software DAC updates\r\n> ");
-            dac_software_step();
-          }
-        }
-      } else if (!g_dma_ok) {
-        dac_software_step();
-      }
-
+/* ------------------------------------------------------------------ */
+/* Bring-up                                                           */
+/* ------------------------------------------------------------------ */
+static void create_task(TaskFunction_t fn, const char *name, uint32_t stack,
+                        UBaseType_t prio)
+{
+  TaskHandle_t handle = NULL;
+  if (xTaskCreate(fn, name, stack, NULL, prio, &handle) != pdPASS) {
+    uart_printf("rtos: failed to create task '%s'\r\n", name);
+    for (;;) {
+      __asm volatile("nop");
     }
+  }
+}
 
-    if (g_ui_dirty || (now - last_ui_ms) >= 1000u) {
-      last_ui_ms = now;
-      g_ui_dirty = 0;
-      draw_ui();
-      gui_flush();
-    }
+int main(void)
+{
+  clock_init();
+  systick_init();
+  usb_serial_init();
+  uart1_init(115200);
+
+  banner();
+
+  spi3_init();
+  w25q_reset();
+  uint32_t flash_id = flash_read_jedec_id();
+  uint32_t flash_mid = flash_read_mid();
+  uart_printf("JEDEC ID : 0x%06lX\r\n", (unsigned long)flash_id);
+  uart_printf("MID/Dev  : 0x%04lX\r\n", (unsigned long)flash_mid);
+
+  keys_init();
+
+  backlight_init();
+  uart_puts("LCD init...\r\n");
+  (void)lcd_init();
+  gui_init();
+  uart_puts("LCD init done\r\n");
+
+  dac_init();
+  dac_start();
+  uart_puts("DAC/TMR6/DMA2 started (1 kHz sine on PA4)\r\n");
+  dso510_scope_init();
+  uart_puts("scope front end ready (PB0-7 data, PB8 clock)\r\n");
+
+  /* Shared state / queues must exist before the tasks start. */
+  app_ui_init();
+  ui_state_t *ui = app_ui_lock();
+  ui->flash_id = flash_id;
+  ui->flash_mid = flash_mid;
+  ui->dma_ok = -1;
+  app_ui_unlock();
+
+  create_task(app_gui_task, "gui", APP_STACK_GUI, APP_PRIO_GUI);
+  create_task(app_house_task, "house", APP_STACK_HOUSE, APP_PRIO_HOUSE);
+  create_task(app_scope_task, "scope", APP_STACK_SCOPE, APP_PRIO_SCOPE);
+  create_task(app_console_task, "console", APP_STACK_CONSOLE,
+              APP_PRIO_CONSOLE);
+
+  uart_printf("FreeRTOS %s: %u application tasks, %lu bytes heap free\r\n",
+              tskKERNEL_VERSION_NUMBER, (unsigned)uxTaskGetNumberOfTasks(),
+              (unsigned long)xPortGetFreeHeapSize());
+
+  /* First redraw happens as soon as the GUI task starts. */
+  app_ui_refresh();
+
+  uart_puts("> ");
+
+  vTaskStartScheduler();
+
+  /* Only reached if the heap ran out while creating the idle task. */
+  uart_puts("rtos: scheduler did not start\r\n");
+  for (;;) {
+    __asm volatile("nop");
   }
 }

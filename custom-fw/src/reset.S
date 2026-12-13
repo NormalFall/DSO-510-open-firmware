@@ -3,6 +3,10 @@
  *
  * The bootloader may enter the application with its own stack, so set MSP
  * before touching the stack, then initialise .data/.bss, the FPU and VTOR.
+ *
+ * The in-app updater jumps here from a FreeRTOS task, where thread mode runs
+ * on PSP (CONTROL.SPSEL = 1).  Switch back to MSP first: the .bss zeroing
+ * below would otherwise wipe the task stack the CPU is still sitting on.
  */
     .syntax unified
     .thumb
@@ -12,6 +16,9 @@
     .type Reset_Handler, %function
 Reset_Handler:
     cpsid   i
+    movs    r0, #0
+    msr     control, r0          /* SPSEL = 0, FPCA = 0: thread mode uses MSP */
+    isb
     ldr     r0, =_estack
     msr     msp, r0
 

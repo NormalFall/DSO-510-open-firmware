@@ -321,6 +321,13 @@ void ram_program_app(uint32_t stage, uint32_t length)
     if ((sp & 0xFFF00000u) == 0x20000000u &&
         pc >= 0x08007000u && pc < 0x08007000u + DSO510_UPDATE_MAX_LEN) {
       *(volatile uint32_t *)0xE000ED08u = 0x08007000u;
+      /* We are running as a FreeRTOS task, i.e. thread mode on PSP.  The new
+       * image must not inherit that stack: its .bss zeroing and its own heap
+       * allocations would overlap it.  Switch thread mode back to MSP before
+       * handing over.  The new Reset_Handler does this too, but an image built
+       * before that fix must also boot. */
+      __asm volatile("mov r0, #0\n\tmsr control, r0\n\tisb"
+                     ::: "r0", "memory");
       __asm volatile("msr msp, %0" : : "r"(sp));
       __asm volatile("bx %0" : : "r"(pc));
     }

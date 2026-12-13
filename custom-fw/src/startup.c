@@ -12,6 +12,8 @@ extern uint32_t _estack;
 
 extern int main(void);
 extern void SysTick_Handler(void);
+extern void SVC_Handler(void);
+extern void PendSV_Handler(void);
 extern void USART1_IRQHandler(void);
 extern void USBFS_L_CAN1_RX0_IRQHandler(void);
 extern void Reset_Handler(void);
@@ -26,8 +28,8 @@ void Default_Handler(void)
 __attribute__((section(".vectors"), used)) const void *vector_table[97] = {
     (void *)&_estack, Reset_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
-    Default_Handler, Default_Handler, Default_Handler, SysTick_Handler,
+    Default_Handler, Default_Handler, Default_Handler, SVC_Handler,
+    Default_Handler, Default_Handler, PendSV_Handler, SysTick_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,

@@ -1,11 +1,19 @@
 # DSO-510 custom firmware
 
-A small, bare-metal firmware for the FNIRSI DSO-510 (AT32F403AVGT7).  It is
-linked at the application base `0x08007000` and is meant to be loaded by the
-vendor IAP bootloader, exactly like the official `APP_DSO-510_V2.0.5` image.
+A small **FreeRTOS-based** firmware for the FNIRSI DSO-510 (AT32F403AVGT7).
+It is linked at the application base `0x08007000` and is meant to be loaded by
+the vendor IAP bootloader, exactly like the official `APP_DSO-510_V2.0.5`
+image.
 
-**Hardware status:** verified on a DSO-510.  Cold boot now initialises the
-XMC pin mux and the LCD correctly, and K1 powers the unit off via PD3.
+**Hardware status:** verified on a DSO-510.  Cold boot initialises the XMC pin
+mux and the LCD correctly, K1 powers the unit off via PD3, and the FreeRTOS
+build runs with all five tasks healthy (`tasks`: console/gui/house/scope/IDLE).
+In-app updates were verified from the RTOS build to the bare-metal image and
+back, so both hand-over directions work.
+
+> **RTOS build:** the firmware now runs on FreeRTOS (Cortex-M4F port,
+> `heap_4`, native FreeRTOS API only).  The previous bare-metal build is
+> preserved in git history.
 
 The firmware is a **peripheral explorer / test image**, not a replacement
 oscilloscope application.  It exercises the hardware map recovered in
@@ -24,6 +32,41 @@ oscilloscope application.  It exercises the hardware map recovered in
 | Scope | external ADC bus PB0–PB7, PB8 = TMR4_CH3 clock, DMA1 C7, software trigger |
 | Buzzer | TMR11 CH1 (PB9), silent by default; `buzzer off` / `buzzer_beep()` |
 
+## RTOS architecture
+
+The FreeRTOS kernel (`11.1.0`, Cortex-M4F port, `heap_4`) is vendored in
+`third_party/freertos/`; the configuration lives in `include/FreeRTOSConfig.h`.
+Board bring-up (clock tree, USB, UART, W25Q64, LCD, DAC, scope front end) still
+runs top-to-bottom from `main()` before the scheduler starts, so a failure
+there still prints on both consoles.
+
+| Task | Prio | Stack | Responsibility |
+| --- | --- | --- | --- |
+| `console` | 4 | 3 KiB | USB CDC + USART1 command line, **only** writer to the consoles, in-app updater loop |
+| `scope` | 3 | 2 KiB | owns TMR4 + DMA1 C7, captures on request, publishes the trace |
+| `house` | 2 | 1.25 KiB | 10 ms key scan, long-press reset, DAC/DMA supervision |
+| `gui`  | 1 | 2 KiB | 320x240 framebuffer redraw (notification or 1 s timeout) |
+| `IDLE` | 0 | 0.75 KiB | `wfi` |
+
+Queues, notifications and one mutex (`ui_state_t`) connect the tasks:
+
+- the key task posts `KEY_EVENT_*` items to a queue drained by `console`;
+- `scope` receives `scope_request_t` items (buffer size + rate + requesting
+  task) and replies with a task notification;
+- `gui` waits on a task notification (`refresh` / `reinit`) with a 1 s timeout
+  and draws from the mutex-protected `ui_state_t` snapshot.
+
+Timing: SysTick runs at 1 kHz.  `SysTick_Handler()` in `src/rtos_time.c`
+forwards to `xPortSysTickHandler()`, so `millis()` and `delay_ms()` keep the
+same API as before — `delay_ms()` becomes `vTaskDelay()` once the scheduler is
+running and busy-waits only during bring-up.  The USB interrupt is assigned
+priority 6 (below `configMAX_SYSCALL_INTERRUPT_PRIORITY`) and never calls a
+kernel API; it only fills the CDC rings.
+
+Console diagnostics: `info` prints uptime, heap free/minimum and the DMA
+fallback state, `tasks` prints the live FreeRTOS task table (state, priority,
+stack high-water mark).
+
 ## Build
 
 From this directory, in the repository's `nix develop` shell:
@@ -36,7 +79,7 @@ Outputs:
 
 ```text
 build/dso510-custom.elf
-build/dso510-custom.bin          <- raw image (26,180 bytes = 0x6644)
+build/dso510-custom.bin          <- raw image (37,012 bytes = 0x9094)
 build/dso510-custom.hex
 build/dso510-custom.map
 ```
@@ -44,12 +87,13 @@ build/dso510-custom.map
 The image is written exactly as linked: it is **not** padded to the stock app
 size (`0x45480`).  Neither the vendor IAP loader nor the in-app updater looks
 at the image length, so nothing needs the full-size file.  The tail of the app
-region (`0x0800D644..0x0804C480` for the current build) simply keeps whatever
+region (`0x0800E000..0x0804C480` for the current build) simply keeps whatever
 was there before.
 
-The image is about 25 KiB.  The linker script reserves
-`0x08007000..0x08067000` for the application; the original app uses only up to
-`0x0804C480`.
+The image is about 35 KiB (the kernel adds ~11 KiB) and SRAM use is
+~174 KiB: 153 KiB framebuffer, 16 KiB FreeRTOS heap, task/queue state.
+The linker script reserves `0x08007000..0x08067000` for the application; the
+original app uses only up to `0x0804C480`.
 
 ## Flash
 
@@ -86,8 +130,8 @@ device to acknowledge.  The app:
 2. writes the image there and verifies the CRC32;
 3. validates the new vector table (SP/PC in the application region);
 4. calls a RAM-resident routine that erases/programs only
-   `0x08007000..0x0800D800` (the image, rounded up to the next 2 KiB sector)
-   and jumps to the new application.
+   `0x08007000..` (the image, rounded up to the next 2 KiB sector) and jumps
+   to the new application.
 
 The bootloader region (`0x08000000..0x08006FFF`) and settings page
 (`0x08006000`) are never written.  The staging area is
@@ -108,8 +152,8 @@ stay in IAP instead of jumping back into the application.  If you miss the
 window, either:
 
 - press **K1** to power off, then hold **OK + Power**, or
-- hold **OK**, then hold any other key for 3 seconds to reset (or send `iap`
-  on the serial console).
+- hold **OK**, then hold any other key for 3 seconds to reset (or send
+  `iap hold` on the serial console).
 
 `flash.sh` also warns if the source file was copied read-only; the IAP only
 recognises a normal archive-attribute file.
@@ -117,12 +161,20 @@ recognises a normal archive-attribute file.
 ## Library
 
 The reusable API is in `include/dso510.h` (register map in
-`include/dso510_regs.h`).  The implementation is split into:
+`include/dso510_regs.h`, RTOS layer in `include/dso510_rtos.h`).  The
+implementation is split into:
 
 - `src/dso510.c` — clock, GPIO, UART, SPI flash, LCD, keys, DAC, PWM, power
+- `src/rtos_time.c` — SysTick/tick hand-over, `millis()`, `delay_ms()`, kernel hooks
+- `src/app_tasks.c` — console/scope/housekeeping/GUI tasks, shared `ui_state_t`
+- `src/main.c` — bring-up, task creation, console command table
 - `src/dso510_scope.c` — external ADC/oscilloscope capture
 - `src/dso510_gui.c` + `src/font5x7.c` — 320x240 framebuffer, text, bars, plots
 - `src/usb_serial.c` + `third_party/at32usb/` — USB CDC-ACM console
+
+The board library itself is still plain C: `systick_init()`, `millis()` and
+`delay_ms()` are the only RTOS-aware calls, and `delay_ms()` behaves the same
+before and after `vTaskStartScheduler()`.
 
 A minimal user program is just:
 
@@ -133,7 +185,7 @@ int main(void)
 {
   dso510_init(115200);          /* clock + UART + SPI + keys + LCD + DAC + scope */
 
-  dso510_lcd_fill(0x0000);      /* or lcd_fill() / lcd_color_bars() */
+  lcd_fill(0x0000);             /* or lcd_color_bars() */
   uart_puts("hello\n");
 
   uint8_t samples[512];
@@ -186,26 +238,31 @@ The implementation uses the AT32 USB device stack (`third_party/at32usb/`) with
 the HICK 48 MHz clock and IRQ 20.  USART1 on PA9/PA10 remains active in
 parallel, so either console works.
 
+One quirk of the vendor stack (present in the bare-metal build too): while the
+boot banner is still being transmitted, the CDC RX path can report a phantom
+packet, so a command typed in the first second after boot may be prefixed with
+junk bytes.  It is cosmetic — `tools/update.py` drains the banner and waits for
+the `>` prompt before sending anything.
+
 ## Entering IAP from the serial console
 
 The vendor bootloader is the AT32 MSC-IAP demo.  It boots the application only
-when the upgrade flag word at `0x08006800` equals `0x41544B38` (ASCII `ATK8`)
-and no button is held; otherwise it stays in IAP.
+when the OK key (PD13, mask bit in `GPIOD.IDT`) is **not** held; otherwise it
+stays in IAP.  The word at `0x08006800` (`0x41544B38`) is only written after a
+successful upgrade to mean "upgrade complete" — it is **not** the boot
+decision, and clearing it does not keep the bootloader in IAP.
 
-`iap` reads that flag, erases the flag page if needed, drops the USB D+
-pull-up (so the host sees a disconnect), and resets.  The bootloader then stays
-in IAP and exposes the `Msc iap` USB volume without holding OK.  After you copy a valid `.bin`, the bootloader re-programs the flag
-and boots the application.
+There is therefore no purely software path into IAP.  The console only offers
+help:
 
 ```text
 iapflag      -> IAP flag @0x08006800 = 0x41544B38
-iap          -> clears the flag, resets, USB IAP volume appears
-iap hold     -> fallback: reset and hold OK through reset
+iap hold     -> prompt, wait 2 s, drop USB, reset (hold OK through the reset)
 ```
 
-If you enter IAP with `iap` and then abort without flashing, the device stays
-in IAP (the flag is clear) until a successful update, exactly like the
-OK-held boot path.
+Software attempts to drive PD13 low and jump into the bootloader fail because
+the bootloader's GPIO init writes the set/reset register and drives PD13 high
+again.  Use **OK + Power** (or `iap hold` while holding OK) instead.
 
 ## GUI / text
 
@@ -217,7 +274,7 @@ the classic 5x7 bitmap font at scale 1..4.  Drawing is clipped and cheap;
 gui_init();
 gui_clear(0x0000);
 gui_fill_rect(0, 0, 320, 24, 0x001F);
-gui_text(6, 4, "DSO-510 RE", 0xFFFF, 0x001F, 2);
+gui_text(6, 4, "DSO-510 RTOS", 0xFFFF, 0x001F, 2);
 gui_printf(8, 40, 0xFFFF, 0x0000, 2, "flash: %06lX", id);
 gui_plot(8, 140, 304, 96, samples, count, 0x07FF, 0x0000);
 gui_flush();
@@ -287,7 +344,7 @@ The demo image is the test harness for the library:
 - `info` reports the current key, charger and DMA state.
 - `lcd` re-initialises the panel and redraws the status page.
 - `keys` prints the raw state of all nine keys.
-- `flash`, `sine on|off`, `off`, `iap` exercise the remaining blocks.
+- `flash`, `sine on|off`, `off`, `tasks` exercise the remaining blocks.
 
 ## Power off
 
@@ -316,7 +373,8 @@ The firmware prints a banner, the flash IDs and key events.  Commands:
 
 ```text
 help        command list
-info        uptime, last key, charger, DMA state
+info        uptime, last key, charger, DMA, heap state
+tasks       FreeRTOS task table (state/prio/stack high-water)
 flash       read W25Q64 JEDEC/MID
 keys        raw state of keys 1..9
 lcd         re-init LCD and redraw the status page
@@ -324,18 +382,21 @@ update      stage and program a new app image (used by tools/update.py)
 sine on     start DAC sine
 sine off    stop DAC sine
 buzzer off  silence the buzzer
+scope [n] [hz]  capture external ADC and print CSV
+selftest    run peripheral checks
 off         power off (PD3 low)
-iap         clear the bootloader flag and reset into IAP
-iap hold    reset and wait for OK-held (fallback)
+iap hold    prompt, reset after 2 s (hold OK through the reset)
 iapflag     show the bootloader upgrade flag
+dump [a] [n]  hex dump internal flash
+dacdbg      dump TMR6/DAC/DMA2 registers (diagnostic)
+dacrate     measure the DAC DMA request rate (expect ~100 kHz)
+locktest    PD13 GPIO write-protect diagnostic
 ```
 
-`iap` clears the upgrade flag at `0x08006800` and resets, so the bootloader
-enters the `Msc iap` volume without holding any key.  `iap hold` keeps the old
-2-second hold-OK fallback.
-
-Holding any key except K1 for 3 seconds also resets the MCU; hold OK through
-that reset to land in IAP.
+`iap hold` drops the USB D+ pull-up, resets, and expects you to hold **OK** so
+the bootloader stays in IAP.  Holding any key except K1 for 3 seconds also
+resets the MCU (the key task posts an event and the console task performs the
+reset); hold OK through that reset to land in IAP.
 
 ## LCD note
 
@@ -358,10 +419,24 @@ controller, adjust `lcd_init()`.
 
 ## DAC note
 
-The firmware first tries the recovered DMA design (TMR6 update -> DMA2 channel
-3 -> DAC1).  If the DMA transfer counter does not move, it disables TMR6 and
-falls back to updating the DAC from the main loop (a slow sine), so you still
-get an output on PA4.
+The signal generator is TMR6 -> **DMA2 channel 3** -> DAC1 (PA4): the timer
+updates at `240 MHz / 1200 / 2 = 100 kHz`, the DMA walks a 100-entry table in
+loop mode, so the output is a 1 kHz sine.
+
+Two details that were wrong until they were measured on hardware:
+
+- TMR6 must enable its overflow DMA request (`TMR6->iden` bit 8, OVFDEN).
+  Without it the timer runs but never requests a transfer.
+- DAC1 is **hard-wired** to DMA2 channel 3.  The flexible request mux
+  (`DMA_SRC_SEL1` bit 24) must therefore stay *off* for DMA2: with it on, the
+  channel follows the mux instead and no request id (checked: all 256) makes
+  the counter move.  This is the opposite of the scope path, which *requires*
+  flexible mode on DMA1 C7 (TMR4 overflow, id `0x4F`).
+
+`info` and `selftest` show `dma: running`, and `dacrate` times a one-shot 64K
+transfer to report the request rate (65535 in 655 ms -> `100053 Hz`).  If the
+counter still does not move, the `house` task falls back to stepping the DAC
+from software (a slow sine), and `dacdbg` prints the TMR6/DAC/DMA2 registers.
 
 ## Safety
 

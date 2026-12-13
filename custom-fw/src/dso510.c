@@ -23,9 +23,6 @@
 #define APB1_CLOCK_HZ   120000000u
 #define APB2_CLOCK_HZ   120000000u
 
-static volatile uint32_t g_ms;
-static volatile int g_systick_ready;
-
 /* Convenience initialiser for the whole board. */
 void dso510_init(uint32_t uart_baud)
 {
@@ -39,53 +36,6 @@ void dso510_init(uint32_t uart_baud)
   dac_init();
   dac_start();
   (void)dso510_scope_init();
-}
-
-/* ------------------------------------------------------------------ */
-/* Time base                                                          */
-/* ------------------------------------------------------------------ */
-void SysTick_Handler(void)
-{
-  g_ms++;
-}
-
-void systick_init(void)
-{
-  /* The bootloader may have left peripheral IRQs enabled.  This image only
-   * uses SysTick, so mask everything in the NVIC first. */
-  for (int i = 0; i < 8; i++) {
-    ((volatile uint32_t *)0xE000E180u)[i] = 0xFFFFFFFFu;
-    ((volatile uint32_t *)0xE000E280u)[i] = 0xFFFFFFFFu;
-  }
-
-  SYST_RVR = (SYSTEM_CLOCK_HZ / 1000u) - 1u;
-  SYST_CVR = 0;
-  SYST_CSR = 7u; /* processor clock, interrupt, enable */
-  g_systick_ready = 1;
-  __asm volatile("cpsie i");
-}
-
-uint32_t millis(void)
-{
-  return g_ms;
-}
-
-void delay_ms(uint32_t ms)
-{
-  if (g_systick_ready) {
-    uint32_t start = g_ms;
-    while ((g_ms - start) < ms) {
-      __asm volatile("nop");
-    }
-    return;
-  }
-
-  /* Fallback busy loop before SysTick is enabled. */
-  while (ms--) {
-    for (volatile uint32_t i = 0; i < 30000u; i++) {
-      __asm volatile("nop");
-    }
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -777,17 +727,24 @@ void dac_init(void)
   TMR6->ctrl2 = (TMR6->ctrl2 & ~0x70u) | 0x20u; /* MMS = update */
   TMR6->div = 1199;
   TMR6->pr = 1;
+  /* Overflow DMA request enable (TMR6 IDEN bit 8).  Without this the timer
+   * never issues a request to DMA2 channel 3, the transfer counter stays at
+   * its initial value and dac_dma_running() falls back to software stepping.
+   * TMR4 in dso510_scope.c needs the same bit for its capture channel. */
+  TMR6->iden |= TMR_IDEN_OVFDEN;
   TMR6->swevt = 1;
 
-  /* DMA2 channel 3: memory -> DAC1 data register, circular, 100 halfwords. */
+  /* DMA2 channel 3: memory -> DAC1 data register, circular, 100 halfwords.
+   * DAC1 is hard-wired to this channel, so the flexible request mux must stay
+   * *disabled* (DMA_SRC_SEL1 bit 24).  Enabling it reroutes channel 3 to the
+   * mux source and the DAC requests are never seen (verified on hardware:
+   * with flex on, no request id 0x00..0xFF moves the transfer counter). */
   DMA_Channel_Type *ch = DMA_CH(DMA2_BASE, 3);
+  DMA_SRC_SEL1(DMA2_BASE) &= ~(1u << 24);
   ch->ctrl = 0;
   ch->dtcnt = 100;
   ch->paddr = (uint32_t)&DAC->d1dth12r;
   ch->maddr = (uint32_t)sine_table;
-  DMA_SRC_SEL0(DMA2_BASE) =
-      (DMA_SRC_SEL0(DMA2_BASE) & ~(0xFFu << 16)) | (0x50u << 16);
-  DMA_SRC_SEL1(DMA2_BASE) |= (1u << 24); /* flexible request mode */
   DMA_CLR(DMA2_BASE) = 0xF00u;
   ch->ctrl = 0x06B1u; /* chen, mem->periph, loop, minc, 32/16-bit */
 }

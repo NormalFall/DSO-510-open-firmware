@@ -7,15 +7,33 @@ specific to coding agents.
 ## Current known-good state
 
 - Custom app runs from `0x08007000`.
+- **FreeRTOS build verified on hardware**: boots from the vendor IAP, USB CDC
+  enumerates, `tasks` shows 5 tasks, `flash`/`selftest`/`scope` pass, LCD shows
+  `DSO-510 RTOS`.
+- **DAC DMA works** (fixed in this revision): `info`/`selftest` report
+  `dma: running`, and `dacrate` measures 65535 transfers in 655 ms
+  (`-> 100053 Hz`), i.e. TMR6 paces the DAC at its 100 kHz update rate and
+  the 100-sample table gives the intended 1 kHz sine on PA4.
+- **Both update paths verified in both directions** (RTOS -> bare-metal ->
+  RTOS), i.e. the updater hand-over works for images with and without the
+  `CONTROL.SPSEL` fix.
+- FreeRTOS-Kernel 11.1.0, Cortex-M4F port, `heap_4`, 1 kHz tick, 16 KiB heap;
+  all tasks/queues dynamically allocated.  `info` reports 6248 bytes heap free
+  (min-ever 6248) with the default stacks.
 - USB CDC console works: USB ID `2e3c:5740`, Linux `/dev/ttyACM*`, 115200 8N1.
 - `flash` reports `JEDEC ID: 0xEF4017`, `MID/Dev: 0xEF16`.
 - `selftest`: clock PASS, SPI flash PASS, scope PASS.
 - In-app updater works end-to-end (staged the image, CRC32, programmed app
   region, rebooted, USB re-enumerated).
 - Current built image: `custom-fw/build/dso510-custom.bin`
-  SHA-256 `e159d61411334d25b317490fe6f1e929ab088019e9b48ebf1117df789469d508`
-  (26180 bytes = 0x6644, **not** padded to the stock 0x45480 size).
-- ELF: text 25772, data 408, bss 157640.
+  SHA-256 `f4cd562cf76c1ad475ac9f78f6da16b919a0936d8c5ff52326b5aaa3a10e3537`
+  (37012 bytes = 0x9094, **not** padded to the stock 0x45480 size).
+- ELF: text 36608, data 404, bss 176884 (153 KiB framebuffer + 16 KiB RTOS
+  heap + task/queue state).  Free RAM above `.bss`: ~50 KiB.
+- `.ramfunc` (only `ram_program_app`) at `0x20000194..0x20000470`, copied by
+  `reset.S`.
+- Stack high-water marks on the default configuration (`tasks` command, in
+  words): console 288, gui 340, house 122, scope 463, IDLE 165.
 - Original stock app: `firmware/stock/APP_DSO-510_V2.0.5_250114.bin`,
   size 0x45480, base 0x08007000,
   SHA-256 `0afd2b1153f66920edfe763f714e3455751ee4d326d6dc852082a8e5c9394d28`.
@@ -38,6 +56,51 @@ specific to coding agents.
 - The updater must remain limited to the application area.  The project-wide
   policy is in `README.md`.
 
+## RTOS invariants
+
+- The scheduler must be the only owner of SysTick after
+  `vTaskStartScheduler()`.  `SysTick_Handler()` lives in `src/rtos_time.c`,
+  increments the `millis()` counter, and forwards to `xPortSysTickHandler()`
+  only when the scheduler is running.  Do not add a second SysTick handler or
+  reprogram `SYST_RVR` from task context.
+- `systick_init()` is still called during bring-up so `delay_ms()` works before
+  the scheduler.  Do not remove it; without it USB/LCD bring-up delays become
+  no-ops.
+- Kernel-owned exceptions are routed through the names in
+  `include/FreeRTOSConfig.h`:
+  `#define vPortSVCHandler SVC_Handler` / `#define xPortPendSVHandler PendSV_Handler`.
+  `src/startup.c` must keep vector slot 11 (`SVC_Handler`), 14
+  (`PendSV_Handler`) and 15 (`SysTick_Handler`).  `xPortStartScheduler()`
+  asserts the first two at boot.
+- Only the `console` task writes to the consoles (UART or USB CDC).  Other
+  tasks post events (`key_event_t`) or shared state; this keeps command
+  output from interleaving.
+- The `scope` task owns TMR4 and DMA1 channel 7.  Do not call
+  `dso510_scope_capture()` from another task; use `app_scope_capture()`.
+- `ui_state_t` is shared through `app_ui_lock()`/`app_ui_unlock()`.  Do not
+  read or write it without the mutex.
+- The updater runs inside the `console` task (busy loop while
+  `dso510_update_active()`).  `ram_program_app` still executes with
+  interrupts masked (`cpsid i`) and never returns, so no kernel code may run
+  while internal flash is being programmed.
+- **Stack pointer hand-over is critical.**  A FreeRTOS task runs in thread mode
+  on PSP; the updater's hand-over must therefore clear `CONTROL.SPSEL` before
+  jumping (`ram_program_app`) and `Reset_Handler` must do the same before it
+  touches a stack (`src/reset.S`).  Without this the new image runs its
+  bring-up on the old task stack, inside its own `.bss`/heap, and hangs the
+  moment it creates tasks.  This was observed on hardware: the device stopped
+  enumerating after an in-app update until power-cycled.  Keep both halves —
+  the `reset.S` half also protects images flashed by an older updater.
+  After any change to the jump path, re-test an in-app update end to end.
+- USB IRQ 20 is set to NVIC priority 6 (below
+  `configMAX_SYSCALL_INTERRUPT_PRIORITY` = 5) and must not call FreeRTOS APIs;
+  it only fills the CDC rings.
+- Keep `configTOTAL_HEAP_SIZE` and the task stacks in `include/dso510_rtos.h`
+  in sync.  `info` prints free/min-ever heap and `tasks` prints the stack
+  high-water marks — check them before shrinking anything.
+- `configASSERT`, the stack-overflow hook and the malloc-failed hook all halt
+  the CPU after printing; they are the RTOS equivalent of a hard fault.
+
 ## Quick start
 
 ```sh
@@ -57,6 +120,11 @@ Nix build from the repository root:
 ```sh
 nix build .#custom-fw
 ```
+
+Flake sources are filtered by the git index, so **new source files must be
+`git add`ed** before `nix build`; otherwise the sandbox build fails with
+`No rule to make target 'build/<new>.o'`.  Building inside the working tree
+with `make` has no such restriction.
 
 ## Flashing / updating
 
@@ -153,39 +221,56 @@ custom-fw/
   include/dso510.h             public board API
   include/dso510_regs.h        minimal AT32 register map
   include/dso510_gui.h         GUI API
+  include/dso510_rtos.h        RTOS task layout, ui_state_t, priorities/stacks
   include/dso510_update.h      updater API
+  include/FreeRTOSConfig.h     kernel configuration (240 MHz, 1 kHz, 16 KiB heap)
   include/usb_serial.h         USB CDC console API
   src/dso510.c                 clocks, GPIO, UART, SPI3/W25Q, LCD, keys,
                                DAC, buzzer, charger, internal flash, reset
+  src/rtos_time.c              SysTick/tick hand-over, millis, delay_ms, hooks
+  src/app_tasks.c              console/scope/house/GUI task bodies, ui_state_t
   src/dso510_scope.c           external ADC capture via TMR4 + DMA1 C7
   src/dso510_gui.c             320×240 framebuffer, text, bars, plot
   src/font5x7.c                Adafruit-GFX 5×7 font (BSD)
   src/usb_serial.c             USB CDC-ACM console (AT32 USB stack)
   src/dso510_update.c          W25Q staging + CRC32 + RAM programmer
-  src/main.c                   console, UI, demo commands
-  src/startup.c                vector table (includes USB IRQ 20)
+  src/main.c                   bring-up, task creation, console commands
+  src/startup.c                vector table (SVC/PendSV/SysTick + USB IRQ 20)
   src/reset.S                  SP, data/bss/ramfunc copy, FPU, VTOR
   third_party/at32usb/         vendor USB device/CDC stack + CMSIS
+  third_party/freertos/        FreeRTOS-Kernel 11.1.0 (MIT)
   tools/update.py              host updater
   tools/watch_iap.sh           wait for Msc iap volume
   tools/scope_plot.py          CSV scope plotter
 ```
 
+Task layout (see `include/dso510_rtos.h`):
+
+```text
+console  prio 4  3 KiB    USB/USART console, updater loop (only console writer)
+scope    prio 3  2 KiB    owns TMR4 + DMA1 C7, queue-driven captures
+house    prio 2  1.25 KiB 10 ms keys, long press, DAC/DMA supervision
+gui      prio 1  2 KiB    framebuffer redraw on notify or 1 s timeout
+IDLE     prio 0  0.75 KiB wfi
+```
+
 Important linker/startup details:
 
 - App link base `0x08007000`; vector table at the start.
-- `.ramfunc` is linked at RAM `0x20000198..0x20000468` and copied from flash
+- `.ramfunc` is linked at RAM `0x20000194..0x20000464` and copied from flash
   by `reset.S`.  It contains `ram_program_app`, which must not call any
   flash-resident function.  It only uses raw SPI3/GPIO/flash registers.
-- BSS starts after `.ramfunc`; the GUI framebuffer is ~153 KiB, total BSS
-  ~157 KiB.
-- `.noinit` holds the boot counter shown in the LCD header as `boot N`.
+- BSS starts after `.ramfunc`; the GUI framebuffer is ~153 KiB, the FreeRTOS
+  heap is 16 KiB, total BSS ~173 KiB.
+- `.noinit` holds the boot counter shown in the LCD header as `boot N`
+  (owned by `app_tasks.c`).
 
 ## Console commands
 
 ```text
 help        command list
-info        uptime, last key, charger, DMA state
+info        uptime, last key, charger, DMA, heap free/min ever
+tasks       FreeRTOS task table (state/prio/stack high-water)
 flash       read W25Q64 JEDEC/MID (must be EF4017/EF16)
 keys        raw state of keys 1..9
 lcd         re-init LCD and redraw the status page
@@ -198,6 +283,8 @@ off         power off (PD3 low)
 iap hold    reset and wait for OK-held (physical key fallback)
 iapflag     show the bootloader flag at 0x08006800
 dump [a] [n] hex dump internal flash (default 0x08000000 0x7000)
+dacdbg      dump TMR6/DAC/DMA2 C3 registers (diagnostic)
+dacrate     measure the DAC DMA request rate (expect ~100 kHz)
 locktest    verify PD13 GPIO write-protect behavior (diagnostic)
 update <len> <crc32>  stage and program a new app image
 ```
@@ -214,8 +301,8 @@ USART1 PA9 TX / PA10 RX.  `uart_putc` writes to both.
 - `uart_puts` adds `\r` before `\n`; strings that already contain `\r\n`
   produce `\r\r\n`.  Harmless, but avoid double CR in new code.
 - The USB CDC TX/RX rings are in `usb_serial.c`; `usb_serial_poll()` must be
-  called from the main loop.  The updater drains USB RX directly with
-  `usb_serial_getc()`.
+  called from the console task (it is, once per tick).  The updater drains USB
+  RX directly with `usb_serial_getc()`.
 - `system_reset()` / `NVIC_SystemReset()` is the official CMSIS path, but a
   soft reset after full app init did not reliably re-enumerate USB in testing.
   Prefer the updater’s jump-to-new-app path or physical OK+Power.
@@ -223,6 +310,43 @@ USART1 PA9 TX / PA10 RX.  `uart_putc` writes to both.
   loops.  Recover via physical IAP.
 - Do not use `locktest` to drive PD13 low for IAP; the bootloader’s pull-up
   write overrides it.
+- Known pre-existing quirk (confirmed on the bare-metal build too, do not
+  chase it as an RTOS regression): a command typed in the first second after
+  boot can arrive with junk bytes (e.g. `unknown command: ============info`).
+  The vendor CDC stack reports phantom RX data while the boot banner is still
+  being transmitted (`cdc_class.c` PMA buffer).  It is cosmetic:
+  `tools/update.py` drains the banner and waits for `>` first, so updates are
+  unaffected.
+- DMA request routing differs per instance and is easy to get wrong:
+  - `DMA1` channel 7 (scope) **needs** flexible mode:
+    `DMA_SRC_SEL1(DMA1) |= 1<<24` and `CH7_SRC = 0x4F` (TMR4 overflow),
+    programmed per capture in `dso510_scope.c`.
+  - `DMA2` channel 3 (DAC1) must have flexible mode **off**: DAC1 is
+    hard-wired to DMA2 C3.  Turning on `DMA_SRC_SEL1(DMA2)` bit 24 reroutes
+    the channel to the mux and the DAC requests are never seen — verified by
+    sweeping all 256 request ids, none of which moved the counter, while
+    flex-off moved it for every trigger select.  `dacdbg` prints the live
+    `sel0/sel1/c3ctrl/dtcnt` if this ever regresses.
+  Both timers also need their `IDEN` overflow-DMA bit (`TMR_IDEN_OVFDEN`,
+  bit 8) set, otherwise the timer never requests anything.
+- `dacdbg` / `dacrate` are intentional diagnostics: `dacdbg` re-inits the DAC
+  and dumps TMR6/DAC/DMA2 registers, `dacrate` times a one-shot 64K transfer
+  to report the request rate (expect ~100 kHz).
+- RTOS symptom guide:
+  - `RTOS ASSERT <file>:<line>` right after the banner: vector table slots
+    11/14 are wrong, or `configASSERT` caught a bad handler installation.
+  - `RTOS STACK OVERFLOW in '<task>'`: raise that task's stack in
+    `include/dso510_rtos.h` (and/or `configTOTAL_HEAP_SIZE`).
+  - `RTOS MALLOC FAILED`: increase `configTOTAL_HEAP_SIZE`.
+  - Console alive but LCD never redraws: the `gui` task is blocked on the
+    `ui_state_t` mutex; check for code holding `app_ui_lock()` across a
+    blocking call.
+  - `info` reports `heap: N free` very low: shrink stacks before adding
+    features.
+- `-MMD -MP` header dependencies are enabled; a header change (especially
+  `FreeRTOSConfig.h`) now rebuilds everything that includes it.  This matters:
+  a stale `port.o` built with a different config produces a silently broken
+  image.
 
 ## Ghidra / RE workflow
 
@@ -260,9 +384,23 @@ make update PORT=/dev/ttyACM0
 # on the USB console
 flash          # expect EF4017 / EF16
 selftest       # clock, SPI flash, scope
-info
+info           # uptime, DMA state (want `dma: running`), heap free/min ever
+dacrate        # expect ~100 kHz request rate
+tasks          # 5 tasks, stack high-water marks > 0
+scope 512 100000
 help
 ```
+
+After boot the console must print:
+
+```text
+FreeRTOS V11.1.0: 4 application tasks, 7120 bytes heap free
+```
+
+(four tasks; the idle task is created by `vTaskStartScheduler()`, so `tasks`
+later lists five and `info` reports 6248 bytes free), and the LCD header reads
+`DSO-510 RTOS`.  An in-app update must then re-enumerate the CDC device within
+a few seconds — if it does not, the `CONTROL.SPSEL` hand-over is broken.
 
 A successful in-app update prints:
 
@@ -275,6 +413,7 @@ then USB disconnects and re-enumerates as `2e3c:5740`.
 ## Licensing / third-party
 
 - `src/font5x7.c`: Adafruit-GFX classic 5×7 font, BSD.
+- `third_party/freertos/`: FreeRTOS-Kernel 11.1.0, MIT.
 - `third_party/at32usb/`: Artery AT32F403A/407 USB device library, BSD-3-Clause.
 - CMSIS Core headers: Apache-2.0.
 - See `custom-fw/THIRD_PARTY.md`.

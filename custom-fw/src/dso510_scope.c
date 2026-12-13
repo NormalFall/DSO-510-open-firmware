@@ -105,7 +105,7 @@ int dso510_scope_capture(uint8_t *buf, uint32_t count, uint32_t sample_rate)
   TMR4->c3dt = (pr + 1u) / 2u;
   TMR4->cm2 = (TMR4->cm2 & ~0x70u) | 0x60u; /* CH3 PWM mode 1 */
   TMR4->cctrl |= 0x300u;                    /* CH3 enable + polarity */
-  TMR4->iden |= 0x100u;                     /* overflow DMA request */
+  TMR4->iden |= TMR_IDEN_OVFDEN;            /* overflow DMA request */
   TMR4->brk |= 0x8000u;                     /* output enable */
   TMR4->stctrl |= 0x80u;
   TMR4->swevt = 1u;
