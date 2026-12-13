@@ -1,91 +1,142 @@
-# DSO-510 reverse engineering and custom firmware
+# Custom firmware for the FNIRSI DSO-510
 
-This repository reverse-engineers the FNIRSI DSO-510 handheld oscilloscope
-(AT32F403AVGT7) and provides:
+An open-source firmware for the FNIRSI **DSO-510** pocket oscilloscope. It is
+built on a full reverse-engineering of the device: the firmware reuses the
+scope's existing hardware (the same screen, keys and USB port) and runs a
+modern FreeRTOS system with a serial console, a working signal generator, an
+oscilloscope capture pipeline and a safe in-app updater.
 
-- recovered memory, GPIO and peripheral maps;
-- a reusable board library and a FreeRTOS-based demo firmware in `custom-fw/`;
-- a USB CDC console and an in-app firmware updater designed for fast,
-  scriptable development.
+> **⚠️ Very early stage: read this first**
+>
+> This project is **pre-alpha**. The firmware is a *hardware exploration
+> image*, **not** a replacement oscilloscope application: there is no
+> measurement interface, no trigger menu and no settings yet. It is a proof
+> that the reverse-engineered hardware map is correct, and a starting point
+> for building one.
+>
+> - Verified on a single DSO-510 unit; other hardware revisions may differ.
+> - Expect rough edges and changes without notice.
+> - Use it at your own risk; nothing here is warranted for any purpose.
+>
+> The one thing it gets right from the start is safety: the install is
+> non-destructive and **you can always flash the original firmware back**
+> (see below).
 
-Details:
+## Why it is safe to try
 
-- `docs/REVERSE_ENGINEERING.md` — full reverse-engineering report and recovered memory map.
-- `docs/notes/peripheral-layout.md` — hardware/peripheral reference.
-- `custom-fw/README.md` — build, library API, console commands, updater.
-- `AGENTS.md` — technical invariants and workflows for coding agents.
+### Non-destructive
 
-## Repository layout
+The custom firmware only replaces the *application* of the device. The
+vendor bootloader, the settings page and everything else on the chip are left
+exactly as they are.
+
+### The original bootloader stays intact, so you can go back at any time
+
+FNIRSI's built-in update loader is never modified, so the scope's factory
+recovery path keeps working forever. In practice that means:
+
+- **If you change your mind, the original firmware comes back at any time.**
+  The stock image is stored in this repository
+  (`firmware/stock/APP_DSO-510_V2.0.5_250114.bin`). Re-flash it with the same
+  simple USB-disk procedure as the custom one, and the device is back to
+  exactly how it was out of the box.
+- **Even a completely dead firmware is recoverable.** If the custom firmware
+  ever fails to start, hold **OK** and press **Power**: the scope appears as a
+  USB drive, you copy an image to it, done. No programmer, no special tools,
+  no bricked hardware.
+- **Updates don't need the USB disk at all.** Once the custom firmware runs,
+  it can update itself over the USB console in a couple of seconds
+  (`make update`), without touching the bootloader either.
+
+## What it does today
+
+- **Boots from the stock bootloader** and shows a status page on the 320×240
+  screen; all nine keys are working, and the power key really powers off.
+- **Serial console on the scope's USB port**: open it with any terminal
+  program (`/dev/ttyACM*`, 115200 8N1) and type commands to inspect and drive
+  the hardware: `help` lists them all.
+- **Signal generator**: a 1 kHz sine wave on the probe output, produced by
+  hardware (timer + DMA), not by busy-waiting in software.
+- **Oscilloscope capture**: samples the external ADC bus through a timer and
+  DMA and streams the trace as CSV over the console, ready to plot.
+- **Runs on FreeRTOS**: a proper real-time kernel with separate tasks for
+  console, scope, keys and the display, instead of one big super-loop.
+- **Self-updating**: verified end-to-end in both directions (custom firmware
+  ↔ original-style image), so the recovery path is exercised, not assumed.
+
+The goal is to grow this into a real, open replacement for the vendor
+application (measurement UI, hardware triggering, signal-generator menus and
+settings) on top of the already-verified hardware map.
+
+## Getting started
+
+The short version. Per-distro toolchain instructions and the full step-by-step
+live in [`INSTALLATION.md`](INSTALLATION.md); the console command reference
+lives in [`custom-fw/README.md`](custom-fw/README.md).
+
+1. **Build it.**
+
+   ```sh
+   nix develop            # toolchain (or install arm-none-eabi-gcc + make)
+   cd custom-fw && make   # -> build/dso510-custom.bin
+   ```
+
+2. **Enter IAP mode with the keys.** Power the scope off, **press and hold
+   OK**, then press **Power**. A USB mass-storage volume appears when you
+   plug the cable in.
+
+3. **Copy the firmware** to that volume (a normal file copy) and keep holding
+   OK until it reboots:
+
+   ```sh
+   ./custom-fw/flash.sh   # or: cp custom-fw/build/dso510-custom.bin /media/you/IAP/
+   ```
+
+That's it. The scope boots the custom firmware and the USB console appears.
+To go back to the original firmware: same three steps, but copy
+`firmware/stock/APP_DSO-510_V2.0.5_250114.bin` instead.
+
+## What's in this repository
 
 ```text
-custom-fw/          custom firmware, library, USB CDC, updater, host tools
-firmware/stock/     original vendor application image (recovery)
-firmware/dumps/     bootloader dump used for RE
-docs/               reverse-engineering report and recovered notes
-tools/re/           GPIO/peripheral/vector/disassembly scripts
-tools/ghidra/       Ghidra scripts and the pre-analyzed project
-vendor/             vendored AT32 SVD/headers
-build/              generated analysis artifacts (ignored)
+custom-fw/          the firmware: FreeRTOS app, hardware drivers, USB console,
+                    updater, and host tools
+firmware/stock/     the original vendor firmware (your way back)
+firmware/dumps/     the bootloader, dumped for reverse engineering
+docs/               the reverse-engineering report and recovered hardware notes
+tools/              analysis scripts and the pre-analyzed Ghidra project
 ```
 
-## Safety: bootloader and settings page
+Documentation:
 
-The vendor bootloader and settings are **read-only** for this project:
+- [`INSTALLATION.md`](INSTALLATION.md): per-distro toolchain setup,
+  step-by-step first install, and how to flash the original firmware back.
+- [`custom-fw/README.md`](custom-fw/README.md): building, the console
+  command reference, the updater protocol, recovery details. Start here.
+- [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md): how the
+  hardware map was recovered.
+- `AGENTS.md`: technical invariants for contributors and coding agents.
 
-| Region | Address |
-| --- | --- |
-| Vendor bootloader | `0x08000000..0x08006FFF` |
-| Settings / upgrade flag | `0x08006000..0x08006FFF` |
-| Application | `0x08007000..0x0804C480` |
+## Goals
 
-- Never erase or program the bootloader or settings page.  The vendor IAP is
-  the recovery path and must stay intact.
-- The in-app updater writes only the application area.  Keep it that way.
-- Keep a copy of the original
-  `firmware/stock/APP_DSO-510_V2.0.5_250114.bin` so the stock firmware can be restored.
-- To recover, power off, hold **OK**, press **Power**, then copy a firmware
-  image to the `Msc iap` volume.  If the power button is unresponsive,
-  disconnect battery/USB and try again.
-
-The flag at `0x08006800` is the bootloader’s “upgrade complete” marker, not an
-IAP request flag.  Clearing it does not make the bootloader stay in IAP.
-
-## Quick build and update
-
-```sh
-nix develop
-
-cd custom-fw
-make
-make report   # image size, SHA-256, sections, .ramfunc range, free RAM
-make update PORT=/dev/ttyACM0
-```
-
-The updater streams a CRC32-checked image over USB CDC, stages it in the
-W25Q64, and programs only the application region.  See
-`custom-fw/README.md` for the protocol and recovery details.
-
-## Documentation conventions
-
-Prose is deliberately free of build outputs, so a normal commit does not have
-to touch the docs:
-
-- **Values that change per commit** (image size, SHA-256, section sizes,
-  `.ramfunc` range, free RAM) come from `cd custom-fw && make report`.
-- **Runtime values** (free heap, task stack high-water marks, DAC DMA rate,
-  flash ID) come from the console: `info`, `tasks`, `dacrate`, `flash`.
-- **Only stable facts are written down**: hardware addresses and pin maps,
-  the external reference artifacts in `firmware/`, protocol constants and the
-  safety policy above.
-- The console command reference lives in `custom-fw/README.md`; the runtime
-  truth is the `help` command.
-
-`AGENTS.md` repeats this rule for coding agents.
+1. **Feature-complete with the original firmware.** The end goal is a 1:1
+   replacement for the vendor application: every feature of the stock
+   DSO-510 firmware, re-implemented openly on the recovered hardware map.
+2. **A usable USB oscilloscope.** Expose the measurement front end over USB so
+   the DSO-510 can be used as an external oscilloscope directly from the
+   host.
 
 ## Licensing
 
-The custom firmware is provided as-is.  It links FreeRTOS-Kernel
-(MIT-licensed, vendored in `custom-fw/third_party/freertos/`), the bundled 5×7
-font is BSD-licensed (Adafruit-GFX), the AT32 USB device library is
-BSD-3-Clause and the CMSIS headers are Apache-2.0.  See
-`custom-fw/THIRD_PARTY.md`.
+This project is licensed under the **GNU Affero General Public License,
+version 3 (AGPL-3.0)** — see [`LICENSE`](LICENSE) for the full text. In short:
+if you distribute a modified version, or run it as a network service, you must
+make the corresponding source available under the same terms. The AGPL is what
+keeps an open re-implementation of this hardware open.
+
+The custom firmware is provided as-is, without warranty. It is built on
+FreeRTOS (MIT), an Adafruit 5×7 font (BSD), the Artery USB device library
+(BSD-3-Clause) and CMSIS headers (Apache-2.0); those third-party parts stay
+under their own licenses — see `custom-fw/THIRD_PARTY.md`. The vendor firmware
+in `firmware/` belongs to FNIRSI/Artery, is **not** covered by the AGPL, and is
+kept only as a recovery artifact and reverse-engineering input.
