@@ -1,0 +1,176 @@
+/*
+ * DSO-510 oscilloscope front end.
+ *
+ * Recovered path:
+ *   - external ADC data bus: PB0..PB7 (input floating)
+ *   - ADC sample clock:      PB8 = TMR4_CH3 (AF push-pull, 50% PWM)
+ *   - trigger input:         PA0 = EXINT0 (optional)
+ *   - capture DMA:           DMA1 channel 7, 8-bit, GPIOB.IDT -> memory
+ *   - DMA request:           TMR4 overflow (flexible request id 0x4F)
+ *
+ * This is a free-running capture.  Triggering is done in software on the
+ * captured buffer; the stock app's EXINT0/TMR12 hardware trigger path can be
+ * added later without changing the API.
+ */
+
+#include "dso510_regs.h"
+#include "dso510.h"
+
+#define SCOPE_TIMER_HZ 240000000u
+#define DMA1_C7_FULL_FLAG (1u << 25)
+
+static uint32_t g_scope_rate;
+
+static void scope_calc_div_pr(uint32_t rate, uint32_t *div, uint32_t *pr)
+{
+  if (rate == 0u) {
+    rate = 100000u;
+  }
+
+  uint32_t total = SCOPE_TIMER_HZ / rate;
+  if (total == 0u) {
+    total = 1u;
+  }
+
+  uint32_t d = 0u;
+  while ((total / (d + 1u)) > 65536u && d < 65535u) {
+    d++;
+  }
+  uint32_t p = total / (d + 1u);
+  if (p == 0u) {
+    p = 1u;
+  }
+
+  *div = d;
+  *pr = p - 1u;
+}
+
+int dso510_scope_init(void)
+{
+  CRM_APB2EN |= CRM_APB2EN_GPIOA | CRM_APB2EN_GPIOB;
+  CRM_AHBEN |= CRM_AHBEN_DMA1;
+  CRM_APB1EN |= (1u << 2); /* TMR4 */
+
+  /* PB0..PB7 = external ADC data bus, input floating. */
+  gpio_config(GPIOB, 0x00FFu, GPIO_CFG_IN_FLOAT);
+
+  /* PB8 = TMR4_CH3 sample clock output. */
+  gpio_config(GPIOB, 1u << 8, GPIO_CFG_AF_PP);
+
+  /* PA0 = EXINT0 trigger input (not used by the software trigger yet). */
+  gpio_config(GPIOA, 1u << 0, GPIO_CFG_IN_FLOAT);
+
+  /* Keep TMR4 stopped until a capture starts. */
+  TMR4->ctrl1 = 0;
+  DMA_CH(DMA1_BASE, 7)->ctrl = 0;
+  return 0;
+}
+
+int dso510_scope_capture(uint8_t *buf, uint32_t count, uint32_t sample_rate)
+{
+  if (buf == 0 || count == 0u) {
+    return -1;
+  }
+  if (count > 65535u) {
+    count = 65535u;
+  }
+
+  uint32_t div, pr;
+  scope_calc_div_pr(sample_rate, &div, &pr);
+  g_scope_rate = SCOPE_TIMER_HZ / ((div + 1u) * (pr + 1u));
+
+  DMA_Channel_Type *ch = DMA_CH(DMA1_BASE, 7);
+
+  /* Stop everything before reprogramming. */
+  TMR4->ctrl1 = 0;
+  ch->ctrl = 0;
+  DMA_CLR(DMA1_BASE) = (0xFu << 24);
+
+  ch->dtcnt = count;
+  ch->paddr = (uint32_t)&GPIOB->idt;
+  ch->maddr = (uint32_t)buf;
+
+  /* Channel 7 flexible request = TMR4 overflow (0x4F). */
+  DMA_SRC_SEL1(DMA1_BASE) =
+      (DMA_SRC_SEL1(DMA1_BASE) & ~(0xFFu << 16)) | (0x4Fu << 16);
+  DMA_SRC_SEL1(DMA1_BASE) |= (1u << 24); /* flexible mode */
+
+  /* 8-bit, peripheral -> memory, memory increment, high priority, enable. */
+  ch->ctrl = 0x3081u;
+
+  /* TMR4: update event = sample clock; CH3 = 50% clock on PB8. */
+  TMR4->ctrl2 = (TMR4->ctrl2 & ~0x70u) | 0x20u; /* MMS = update */
+  TMR4->div = div;
+  TMR4->pr = pr;
+  TMR4->c3dt = (pr + 1u) / 2u;
+  TMR4->cm2 = (TMR4->cm2 & ~0x70u) | 0x60u; /* CH3 PWM mode 1 */
+  TMR4->cctrl |= 0x300u;                    /* CH3 enable + polarity */
+  TMR4->iden |= 0x100u;                     /* overflow DMA request */
+  TMR4->brk |= 0x8000u;                     /* output enable */
+  TMR4->stctrl |= 0x80u;
+  TMR4->swevt = 1u;
+  TMR4->ctrl1 = 1u;
+
+  uint32_t timeout = 50000000u;
+  while ((DMA_STS(DMA1_BASE) & DMA1_C7_FULL_FLAG) == 0u) {
+    if (timeout-- == 0u) {
+      break;
+    }
+  }
+
+  uint32_t ok = (DMA_STS(DMA1_BASE) & DMA1_C7_FULL_FLAG) ? 1u : 0u;
+
+  TMR4->ctrl1 = 0u;
+  ch->ctrl = 0u;
+  DMA_CLR(DMA1_BASE) = (0xFu << 24);
+
+  return ok ? 0 : -1;
+}
+
+uint32_t dso510_scope_last_rate(void)
+{
+  return g_scope_rate;
+}
+
+uint32_t dso510_scope_find_trigger(const uint8_t *buf, uint32_t count,
+                                   uint8_t level, dso510_trigger_edge_t edge)
+{
+  if (buf == 0 || count < 2u) {
+    return 0u;
+  }
+
+  for (uint32_t i = 1u; i < count; i++) {
+    if (edge == DSO510_TRIG_RISING) {
+      if (buf[i - 1u] < level && buf[i] >= level) {
+        return i;
+      }
+    } else {
+      if (buf[i - 1u] > level && buf[i] <= level) {
+        return i;
+      }
+    }
+  }
+  return 0u;
+}
+
+void dso510_scope_print_csv(const uint8_t *buf, uint32_t count,
+                            uint32_t sample_rate)
+{
+  if (buf == 0 || count == 0u) {
+    return;
+  }
+
+  uint8_t min = 0xFFu;
+  uint8_t max = 0u;
+  for (uint32_t i = 0; i < count; i++) {
+    if (buf[i] < min) min = buf[i];
+    if (buf[i] > max) max = buf[i];
+  }
+
+  uart_printf("# scope count=%lu rate=%luHz min=%u max=%u\r\n",
+              (unsigned long)count, (unsigned long)sample_rate, min, max);
+  uart_puts("index,value\r\n");
+  for (uint32_t i = 0; i < count; i++) {
+    uart_printf("%lu,%u\r\n", (unsigned long)i, buf[i]);
+  }
+}

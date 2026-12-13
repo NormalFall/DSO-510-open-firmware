@@ -1,0 +1,83 @@
+gpio_init calls: 39
+      call  port   pins               mode    out         pull   drive    
+0x0800afae  GPIOA  5                  analog  push-pull   none   strong   
+0x08019fb6  GPIOA  2                  mux     push-pull   none   strong   
+0x08019fc2  GPIOA  3                  mux     push-pull   none   strong   
+0x08019fd2  GPIOB  9                  mux     push-pull   none   strong   
+0x08019fde  GPIOA  7                  mux     push-pull   none   strong   
+0x0801b948  GPIOA  4                  analog  push-pull   none   strong   
+0x08024cac  GPIOD  12                 output  push-pull   up     strong   
+0x08024ccc  GPIOC  10                 mux     push-pull   up     strong   
+0x08024ce2  GPIOC  11                 mux     push-pull   up     strong   
+0x08024cf6  GPIOC  12                 mux     push-pull   up     strong   
+0x08029420  GPIOA  9                  mux     push-pull   none   strong   
+0x080294c0  GPIOD  3                  output  push-pull   up     strong   
+0x0802952e  GPIOD  3                  output  push-pull   up     strong   
+0x0802954a  GPIOE  3                  output  push-pull   up     strong   
+0x08029560  GPIOD  6                  output  push-pull   none   strong   
+0x08029574  GPIOD  6                  output  push-pull   none   strong   
+0x0802a56c  GPIOC  4                  output  push-pull   up     strong   
+0x0802a57c  GPIOE  6                  output  push-pull   up     strong   
+0x0802a588  GPIOE  5                  output  push-pull   up     strong   
+0x0802a594  GPIOE  4                  output  push-pull   up     strong   
+0x0802a5be  GPIOC  5                  output  push-pull   up     strong   
+0x0802a608  GPIOA  8                  input   push-pull   up     strong   
+0x0802a62e  GPIOA  0                  input   push-pull   none   strong   
+0x0802a648  GPIOB  8                  output  push-pull   none   strong   
+0x0802a6ce  GPIOB  8                  mux     push-pull   none   strong   
+0x0802a6e4  GPIOB  0,1,2,3,4,5,6,7    input   push-pull   none   moderate 
+0x0802a71a  GPIOA  5                  analog  push-pull   none   strong   
+0x0802a7a2  GPIOC  5                  analog  push-pull   none   strong   
+0x0802a7ae  GPIOA  1                  analog  push-pull   none   strong   
+0x0802a8b4  GPIOA  0                  input   push-pull   none   strong   
+0x0802aa2c  GPIOD  2                  input   push-pull   up     strong   
+0x0802aa42  GPIOC  9                  input   push-pull   up     strong   
+0x0802aa52  GPIOC  7                  input   push-pull   up     strong   
+0x0802aa60  GPIOC  8                  input   push-pull   up     strong   
+0x0802aa6c  GPIOC  6                  input   push-pull   up     strong   
+0x0802aa7a  GPIOD  13                 input   push-pull   up     strong   
+0x0802aa88  GPIOB  15                 input   push-pull   up     strong   
+0x0802aa96  GPIOB  14                 input   push-pull   up     strong   
+0x0802aaa0  GPIOB  13                 input   push-pull   up     strong   
+
+By port/pin:
+  GPIOA0 : input/none/push-pull @0x802a62e; input/none/push-pull @0x802a8b4
+  GPIOA1 : analog/none/push-pull @0x802a7ae
+  GPIOA2 : mux/none/push-pull @0x8019fb6
+  GPIOA3 : mux/none/push-pull @0x8019fc2
+  GPIOA4 : analog/none/push-pull @0x801b948
+  GPIOA5 : analog/none/push-pull @0x800afae; analog/none/push-pull @0x802a71a
+  GPIOA7 : mux/none/push-pull @0x8019fde
+  GPIOA8 : input/up/push-pull @0x802a608
+  GPIOA9 : mux/none/push-pull @0x8029420
+  GPIOB0 : input/none/push-pull @0x802a6e4
+  GPIOB1 : input/none/push-pull @0x802a6e4
+  GPIOB2 : input/none/push-pull @0x802a6e4
+  GPIOB3 : input/none/push-pull @0x802a6e4
+  GPIOB4 : input/none/push-pull @0x802a6e4
+  GPIOB5 : input/none/push-pull @0x802a6e4
+  GPIOB6 : input/none/push-pull @0x802a6e4
+  GPIOB7 : input/none/push-pull @0x802a6e4
+  GPIOB8 : output/none/push-pull @0x802a648; mux/none/push-pull @0x802a6ce
+  GPIOB9 : mux/none/push-pull @0x8019fd2
+  GPIOB13: input/up/push-pull @0x802aaa0
+  GPIOB14: input/up/push-pull @0x802aa96
+  GPIOB15: input/up/push-pull @0x802aa88
+  GPIOC4 : output/up/push-pull @0x802a56c
+  GPIOC5 : output/up/push-pull @0x802a5be; analog/none/push-pull @0x802a7a2
+  GPIOC6 : input/up/push-pull @0x802aa6c
+  GPIOC7 : input/up/push-pull @0x802aa52
+  GPIOC8 : input/up/push-pull @0x802aa60
+  GPIOC9 : input/up/push-pull @0x802aa42
+  GPIOC10: mux/up/push-pull @0x8024ccc
+  GPIOC11: mux/up/push-pull @0x8024ce2
+  GPIOC12: mux/up/push-pull @0x8024cf6
+  GPIOD2 : input/up/push-pull @0x802aa2c
+  GPIOD3 : output/up/push-pull @0x80294c0; output/up/push-pull @0x802952e
+  GPIOD6 : output/none/push-pull @0x8029560; output/none/push-pull @0x8029574
+  GPIOD12: output/up/push-pull @0x8024cac
+  GPIOD13: input/up/push-pull @0x802aa7a
+  GPIOE3 : output/up/push-pull @0x802954a
+  GPIOE4 : output/up/push-pull @0x802a594
+  GPIOE5 : output/up/push-pull @0x802a588
+  GPIOE6 : output/up/push-pull @0x802a57c

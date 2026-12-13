@@ -1,0 +1,9 @@
+/result
+/result-*
+/build/
+/tools/ghidra/projects/
+*.i64
+*.rep
+*.gpr
+custom-fw/build/
+__pycache__/

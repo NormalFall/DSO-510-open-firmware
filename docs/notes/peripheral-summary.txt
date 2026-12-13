@@ -1,0 +1,303 @@
+== ACC ==
+  +00c C1                   R=0   W=1   funcs=main  val=0x1f2c
+  +010 C2                   R=0   W=1   funcs=main  val=0x1f40
+  +014 C3                   R=0   W=1   funcs=main  val=0x1f54
+  +004 CTRL1                R=2   W=2   funcs=main
+
+== ADC1 ==
+  +004 CTRL1                R=2   W=2   funcs=main
+  +008 CTRL2                R=18  W=10  funcs=FUN_08009408,main
+  +04c ODT                  R=1   W=0   funcs=FUN_08009408
+  +02c OSQ1                 R=1   W=1   funcs=main
+  +034 OSQ3                 R=2   W=2   funcs=FUN_08009408,main
+  +00c SPT1                 R=2   W=2   funcs=FUN_08009408,main
+  +000 STS                  R=4   W=0   funcs=FUN_08009408
+
+== BPR ==
+  +02c CTRL                 R=1   W=1   funcs=main
+
+== CRM ==
+  +014 AHBEN                R=8   W=8   funcs=DMA1_Channel2_IRQHandler,FUN_0801a95c,FUN_0801ad00,FUN_0801b8dc,FUN_080317b4,display_handler_00,main
+  +028 AHBRST               R=2   W=0   funcs=FUN_0801a95c
+  +01c APB1EN               R=16  W=16  funcs=FUN_08019f38,FUN_0801a95c,FUN_0801ad00,FUN_0801b8dc,key_handler_02,main
+  +010 APB1RST              R=30  W=30  funcs=FUN_08015b64,FUN_0801a95c,key_handler_02,task_osc
+  +018 APB2EN               R=40  W=40  funcs=FUN_08019f38,FUN_0801ad00,FUN_0801b8dc,key_handler_02,main
+  +00c APB2RST              R=12  W=12  funcs=FUN_08015b64,task_osc
+  +020 BPDC                 R=4   W=2   funcs=FUN_0801a95c,main
+  +022 BPDC                 R=1   W=0   funcs=FUN_0801a95c
+  +004 CFG                  R=41  W=15  funcs=FUN_08020118,SystemInit,main  val=0x0
+  +008 CLKINT               R=0   W=2   funcs=SystemInit,main  val=0x9f0000
+  +000 CTRL                 R=23  W=6   funcs=SystemInit,main
+  +030 MISC1                R=3   W=3   funcs=FUN_08020118,SystemInit,main  val=0x0
+  +054 MISC3                R=9   W=5   funcs=FUN_08020118,main
+  +1ca UNKNOWN+0x1ca        R=1   W=1   funcs=FUN_0801a95c  val=0x3aca
+
+== DAC ==
+  +000 CTRL                 R=20  W=20  funcs=FUN_0801b80c,FUN_0801b8dc,key_handler_02,main
+  +008 D1DTH12R             R=1   W=1   funcs=FUN_0801b80c
+  +014 D2DTH12R             R=2   W=2   funcs=key_handler_02,main
+  +004 SWTRG                R=3   W=3   funcs=FUN_0801b80c,key_handler_02,main
+
+== DMA1 ==
+  +01c C2CTRL               R=33  W=36  funcs=DMA1_Channel2_IRQHandler,FUN_080317b4,display_handler_00  val=0x0
+  +020 C2DTCNT              R=0   W=6   funcs=DMA1_Channel2_IRQHandler,FUN_080317b4,display_handler_00  val=0x0
+  +028 C2MADDR              R=0   W=6   funcs=DMA1_Channel2_IRQHandler,FUN_080317b4,display_handler_00  val=0x0,0x60020000
+  +024 C2PADDR              R=0   W=6   funcs=DMA1_Channel2_IRQHandler,FUN_080317b4,display_handler_00  val=0x0,0x20007470
+  +030 C3CTRL               R=13  W=16  funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0
+  +034 C3DTCNT              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x1d65
+  +03c C3MADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0
+  +038 C3PADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x40010c08
+  +058 C5CTRL               R=13  W=16  funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0xbfef
+  +05c C5DTCNT              R=1   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x1d65
+  +064 C5MADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x3aca
+  +060 C5PADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x40010c08
+  +080 C7CTRL               R=13  W=16  funcs=FUN_08015b64,FUN_0801a95c,task_osc  val=0x0
+  +084 C7DTCNT              R=3   W=4   funcs=EXINT0_IRQHandler,FUN_08015b64,FUN_0801a95c,task_osc  val=0x0,0x7594
+  +08c C7MADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801a95c,task_osc  val=0x0
+  +088 C7PADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801a95c,task_osc  val=0x0,0x40010c08
+  +004 CLR                  R=12  W=17  funcs=DMA1_Channel2_IRQHandler,DMA1_Channel5_IRQHandler,DMA1_Channel7_IRQHandler,FUN_08015b64,FUN_080317b4,display_handler_00,task_osc  val=0x20,0x20000,0x2000000
+  +0a0 DMA_SRC_SEL0         R=1   W=1   funcs=FUN_0801ad00
+  +0a4 DMA_SRC_SEL1         R=8   W=5   funcs=FUN_0801a95c,FUN_0801ad00
+  +000 STS                  R=3   W=0   funcs=DMA1_Channel2_IRQHandler,DMA1_Channel5_IRQHandler,DMA1_Channel7_IRQHandler
+
+== DMA2 ==
+  +008 C1CTRL               R=13  W=16  funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0
+  +00c C1DTCNT              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x1d65
+  +014 C1MADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x582f
+  +010 C1PADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x40010c08
+  +01c C2CTRL               R=13  W=16  funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0
+  +020 C2DTCNT              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x1d65
+  +028 C2MADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0
+  +024 C2PADDR              R=0   W=4   funcs=FUN_08015b64,FUN_0801ad00,task_osc  val=0x0,0x40010c08
+  +030 C3CTRL               R=10  W=11  funcs=FUN_0801b8dc  val=0x0
+  +034 C3DTCNT              R=0   W=2   funcs=FUN_0801b8dc  val=0x0,0x64
+  +03c C3MADDR              R=0   W=2   funcs=FUN_0801b8dc  val=0x0,0x200002ea
+  +038 C3PADDR              R=0   W=2   funcs=FUN_0801b8dc  val=0x0,0x40007408
+  +004 CLR                  R=7   W=7   funcs=FUN_08015b64,FUN_0801b8dc,task_osc
+  +0a0 DMA_SRC_SEL0         R=3   W=3   funcs=FUN_0801ad00,FUN_0801b8dc
+  +0a4 DMA_SRC_SEL1         R=6   W=3   funcs=FUN_0801ad00,FUN_0801b8dc
+
+== EXINT ==
+  +004 EVTEN                R=0   W=1   funcs=EXINT0_IRQHandler  val=0x0
+  +000 INTEN                R=0   W=1   funcs=EXINT0_IRQHandler  val=0x0
+  +014 INTSTS               R=1   W=3   funcs=EXINT0_IRQHandler  val=0xfffff,0x1
+  +008 POLCFG1              R=0   W=1   funcs=EXINT0_IRQHandler  val=0x0
+  +00c POLCFG2              R=0   W=1   funcs=EXINT0_IRQHandler  val=0x0
+  +010 SWTRG                R=1   W=0   funcs=EXINT0_IRQHandler
+
+== FLASH ==
+  +014 ADDR                 R=0   W=1   funcs=shutdown_or_poweroff  val=0x8006000
+  +010 CTRL                 R=22  W=14  funcs=FUN_080247e8,FUN_080250bc,FUN_080252c4,shutdown_or_poweroff
+  +050 CTRL2                R=2   W=2   funcs=FUN_080247e8,shutdown_or_poweroff
+  +090 CTRL3                R=2   W=2   funcs=FUN_080247e8
+  +00c STS                  R=112 W=1   funcs=FUN_080247e8,FUN_080250bc,FUN_080252c4,shutdown_or_poweroff  val=0x14
+  +04c STS2                 R=21  W=0   funcs=FUN_080247e8
+  +08c STS3                 R=21  W=0   funcs=FUN_080247e8
+  +004 UNLOCK               R=0   W=4   funcs=low_level_init,shutdown_or_poweroff  val=0x45670123,0xcdef89ab
+  +044 UNLOCK2              R=0   W=4   funcs=low_level_init,shutdown_or_poweroff  val=0x45670123,0xcdef89ab
+  +01c USD                  R=1   W=0   funcs=FUN_080250bc
+  +008 USD_UNLOCK           R=0   W=4   funcs=FUN_080250bc,FUN_080252c4  val=0x45670123,0xcdef89ab
+
+== GPIOA ==
+  +008 IDT                  R=9   W=0   funcs=FUN_08009408,FUN_0800d75c,display_handler_09
+
+== GPIOB ==
+  +010 SCR                  R=0   W=1   funcs=main  val=0x100
+
+== GPIOC ==
+  +014 CLR                  R=0   W=6   funcs=key_handler_06,key_handler_08,key_handler_13,main  val=0x20,0x10
+  +010 SCR                  R=0   W=6   funcs=key_handler_06,key_handler_08,key_handler_13,main,task_osc  val=0x10,0x20
+
+== GPIOD ==
+  +014 CLR                  R=0   W=8   funcs=FUN_08024b88,FUN_08024bd4,FUN_08024d40,FUN_08024df4,FUN_0802501c,FUN_08025044,main,shutdown_or_poweroff  val=0x8,0x1000,0x40
+  +008 IDT                  R=8   W=0   funcs=main
+  +010 SCR                  R=0   W=10  funcs=FUN_08024b88,FUN_08024bd4,FUN_08024c34,FUN_08024d40,FUN_08024df4,FUN_0802501c,FUN_08025044,main  val=0x1000,0x8,0x40
+
+== GPIOE ==
+  +014 CLR                  R=0   W=17  funcs=FUN_08008834,key_handler_06,key_handler_08,key_handler_13  val=0x10,0x40,0x20
+  +010 SCR                  R=0   W=8   funcs=FUN_08008834,key_handler_08  val=0x40,0x20,0x10
+
+== NVIC ==
+  +400 IPR0                 R=2   W=2   funcs=main  val=0xff
+  +42b IPR10                R=0   W=1   funcs=FUN_0801a95c  val=0x0
+  +42c IPR11                R=0   W=1   funcs=main  val=0x0
+  +40c IPR3                 R=0   W=3   funcs=DMA1_Channel2_IRQHandler,FUN_080317b4,display_handler_00  val=0x0
+  +40f IPR3                 R=0   W=1   funcs=FUN_0801ad00  val=0x0
+  +411 IPR4                 R=0   W=1   funcs=FUN_0801a95c  val=0x0
+  +414 IPR5                 R=0   W=1   funcs=main  val=0x0
+  +41d IPR7                 R=0   W=1   funcs=FUN_0801a95c  val=0x0
+  +100 ISER0                R=0   W=7   funcs=DMA1_Channel2_IRQHandler,FUN_0801a95c,FUN_0801ad00,FUN_080317b4,display_handler_00,main  val=0x1000,0x20000,0x20000000,0x8000,0x100000
+  +104 ISER1                R=0   W=2   funcs=FUN_0801a95c,main  val=0x800,0x1000
+
+== SCS ==
+  +000 AIRCR                R=15  W=5   funcs=DMA1_Channel2_IRQHandler,FUN_0801a95c,FUN_0801ad00,FUN_0801f0c4,FUN_080317b4,display_handler_00,main
+  +000 CPACR                R=2   W=2   funcs=FUN_0802f97c,SystemInit
+  +000 CPUID                R=2   W=0   funcs=main
+  +000 FPCCR                R=1   W=1   funcs=main
+  +000 ICSR                 R=24  W=11  funcs=DMA1_Channel2_IRQHandler,FUN_0802caa0,FUN_08030654,FUN_0803141c,SysTick_Handler,main,task_display,xQueueCreate,xQueueGenericSend,xQueueReceive,xTaskCreate,xTimerCreate  val=0x10000000
+  +000 SHPR3                R=2   W=2   funcs=main
+  +000 SYST_CSR             R=64  W=22  funcs=main  val=0x0,0x7
+  +000 SYST_CVR             R=0   W=20  funcs=main  val=0x0
+  +000 SYST_RVR             R=0   W=15  funcs=main  val=0x3a97f
+  +000 VTOR                 R=1   W=2   funcs=FUN_0802c1cc,SystemInit,main  val=0x8000000,0x8007000
+
+== SPI3 ==
+  +000 CTRL1                R=19  W=14  funcs=FUN_0802d900,FUN_0802d944
+  +004 CTRL2                R=1   W=1   funcs=FUN_0802d944
+  +00c DT                   R=1   W=1   funcs=FUN_0802d914,FUN_0802d924
+  +01c I2SCTRL              R=1   W=1   funcs=FUN_0802d944
+  +008 STS                  R=1   W=0   funcs=FUN_0802d930
+
+== TMR1 ==
+  +000 CTRL1                R=3   W=3   funcs=FUN_0801ad00
+  +024 CVAL                 R=0   W=1   funcs=FUN_0801ad00  val=0x0
+  +028 DIV                  R=0   W=1   funcs=FUN_0801ad00  val=0x0
+  +00c IDEN                 R=1   W=1   funcs=FUN_0801ad00
+  +02c PR                   R=0   W=1   funcs=FUN_0801ad00  val=0x3
+  +008 STCTRL               R=2   W=2   funcs=FUN_0801ad00
+  +014 SWEVT                R=1   W=1   funcs=FUN_0801ad00
+
+== TMR11 ==
+  +034 C1DT                 R=2   W=4   funcs=FUN_08019f38,shutdown_or_poweroff,task_key,timer1_cb_10ms  val=0x0
+  +020 CCTRL                R=1   W=1   funcs=FUN_08019f38
+  +018 CM1_OUTPUT           R=1   W=1   funcs=FUN_08019f38
+  +000 CTRL1                R=2   W=2   funcs=FUN_08019f38
+  +028 DIV                  R=0   W=1   funcs=FUN_08019f38  val=0x14f8b4
+  +02c PR                   R=0   W=1   funcs=FUN_08019f38  val=0x63
+  +014 SWEVT                R=1   W=1   funcs=FUN_08019f38
+  +004 UNKNOWN+0x4          R=2   W=2   funcs=FUN_08019f38
+  +044 UNKNOWN+0x44         R=1   W=1   funcs=FUN_08019f38
+
+== TMR12 ==
+  +000 CTRL1                R=5   W=5   funcs=EXINT0_IRQHandler,FUN_0801a95c,task_osc
+  +024 CVAL                 R=0   W=1   funcs=FUN_0801a95c  val=0x0
+  +028 DIV                  R=0   W=3   funcs=EXINT0_IRQHandler,FUN_0801a95c,task_osc  val=0x0
+  +00c IDEN                 R=1   W=1   funcs=FUN_0801a95c
+  +010 ISTS                 R=1   W=1   funcs=TMR8_BRK_TMR12_IRQHandler  val=0x200000e8
+  +02c PR                   R=0   W=3   funcs=EXINT0_IRQHandler,FUN_0801a95c,task_osc
+  +008 STCTRL               R=2   W=2   funcs=FUN_0801a95c
+  +014 SWEVT                R=3   W=3   funcs=EXINT0_IRQHandler,FUN_0801a95c,task_osc
+
+== TMR13 ==
+  +000 CTRL1                R=3   W=3   funcs=main
+  +028 DIV                  R=0   W=1   funcs=main  val=0x68db7
+  +00c IDEN                 R=1   W=1   funcs=main
+  +010 ISTS                 R=1   W=1   funcs=TMR8_OVF_TMR13_IRQHandler  val=0x40003000
+  +02c PR                   R=0   W=1   funcs=main  val=0x270f
+  +014 SWEVT                R=1   W=1   funcs=main
+
+== TMR14 ==
+  +034 C1DT                 R=0   W=3   funcs=FUN_08019f38,key_handler_13,task_osc  val=0x834
+  +020 CCTRL                R=1   W=1   funcs=FUN_08019f38
+  +018 CM1_OUTPUT           R=1   W=1   funcs=FUN_08019f38
+  +000 CTRL1                R=2   W=2   funcs=FUN_08019f38
+  +028 DIV                  R=0   W=1   funcs=FUN_08019f38  val=0x0
+  +02c PR                   R=0   W=1   funcs=FUN_08019f38  val=0xffe
+  +014 SWEVT                R=1   W=1   funcs=FUN_08019f38
+  +004 UNKNOWN+0x4          R=2   W=2   funcs=FUN_08019f38
+  +044 UNKNOWN+0x44         R=1   W=1   funcs=FUN_08019f38
+
+== TMR2 ==
+  +020 CCTRL                R=3   W=3   funcs=main
+  +018 CM1_OUTPUT           R=3   W=3   funcs=main
+  +000 CTRL1                R=3   W=3   funcs=main
+  +024 CVAL                 R=0   W=1   funcs=timer1_cb_10ms  val=0x0
+  +028 DIV                  R=0   W=1   funcs=main  val=0x0
+  +02c PR                   R=0   W=1   funcs=main  val=-0x1
+  +008 STCTRL               R=2   W=2   funcs=main
+  +014 SWEVT                R=1   W=1   funcs=main
+
+== TMR3 ==
+  +000 CTRL1                R=3   W=3   funcs=FUN_0801a95c
+  +024 CVAL                 R=0   W=1   funcs=FUN_0801a95c  val=0x0
+  +028 DIV                  R=0   W=1   funcs=FUN_0801a95c  val=0x0
+  +00c IDEN                 R=1   W=1   funcs=FUN_0801a95c
+  +010 ISTS                 R=1   W=1   funcs=TMR3_GLOBAL_IRQHandler
+  +02c PR                   R=0   W=1   funcs=FUN_0801a95c  val=0x63
+  +008 STCTRL               R=2   W=2   funcs=FUN_0801a95c
+  +014 SWEVT                R=1   W=1   funcs=FUN_0801a95c
+
+== TMR4 ==
+  +03c C3DT                 R=0   W=2   funcs=FUN_0801a95c,FUN_0801ad00
+  +020 CCTRL                R=2   W=2   funcs=FUN_0801a95c,FUN_0801ad00
+  +01c CM2_OUTPUT           R=2   W=2   funcs=FUN_0801a95c,FUN_0801ad00
+  +000 CTRL1                R=10  W=10  funcs=DMA1_Channel5_IRQHandler,DMA1_Channel7_IRQHandler,FUN_0801a95c,FUN_0801ad00,TMR8_BRK_TMR12_IRQHandler,key_handler_02
+  +004 CTRL2                R=6   W=6   funcs=FUN_0801a95c,FUN_0801ad00
+  +024 CVAL                 R=0   W=1   funcs=FUN_0801ad00  val=0x0
+  +028 DIV                  R=0   W=2   funcs=FUN_0801a95c,FUN_0801ad00  val=0x3e7,0x0
+  +00c IDEN                 R=1   W=1   funcs=FUN_0801a95c
+  +02c PR                   R=2   W=2   funcs=FUN_0801a95c,FUN_0801ad00  val=0x3e7,0x4
+  +008 STCTRL               R=2   W=2   funcs=FUN_0801a95c,FUN_0801ad00
+  +014 SWEVT                R=2   W=2   funcs=FUN_0801a95c,FUN_0801ad00
+  +044 UNKNOWN+0x44         R=2   W=2   funcs=FUN_0801a95c,FUN_0801ad00
+
+== TMR5 ==
+  +000 CTRL1                R=3   W=3   funcs=FUN_0801ad00
+  +024 CVAL                 R=0   W=1   funcs=FUN_0801ad00  val=0x1
+  +028 DIV                  R=0   W=1   funcs=FUN_0801ad00  val=0x0
+  +00c IDEN                 R=1   W=1   funcs=FUN_0801ad00
+  +02c PR                   R=0   W=1   funcs=FUN_0801ad00  val=0x3
+  +008 STCTRL               R=2   W=2   funcs=FUN_0801ad00
+  +014 SWEVT                R=1   W=1   funcs=FUN_0801ad00
+
+== TMR6 ==
+  +000 CTRL1                R=5   W=5   funcs=FUN_0801b80c,FUN_0801b8dc
+  +004 CTRL2                R=1   W=1   funcs=FUN_0801b8dc
+  +02c PR                   R=0   W=2   funcs=FUN_0801b80c,FUN_0801b8dc  val=0x13
+  +014 SWEVT                R=2   W=2   funcs=FUN_0801b80c,FUN_0801b8dc
+
+== TMR8 ==
+  +000 CTRL1                R=3   W=3   funcs=FUN_0801ad00
+  +024 CVAL                 R=0   W=1   funcs=FUN_0801ad00  val=0x3
+  +028 DIV                  R=0   W=1   funcs=FUN_0801ad00  val=0x0
+  +00c IDEN                 R=1   W=1   funcs=FUN_0801ad00
+  +02c PR                   R=0   W=1   funcs=FUN_0801ad00  val=0x3
+  +008 STCTRL               R=2   W=2   funcs=FUN_0801ad00
+  +014 SWEVT                R=1   W=1   funcs=FUN_0801ad00
+
+== TMR9 ==
+  +034 C1DT                 R=0   W=3   funcs=FUN_08019f38,key_handler_07,key_handler_09
+  +038 C2DT                 R=0   W=1   funcs=FUN_08019f38  val=0x32
+  +020 CCTRL                R=1   W=2   funcs=FUN_08019f38
+  +018 CM1_OUTPUT           R=2   W=2   funcs=FUN_08019f38
+  +000 CTRL1                R=4   W=4   funcs=FUN_08019f38
+  +028 DIV                  R=0   W=2   funcs=FUN_08019f38
+  +02c PR                   R=0   W=2   funcs=FUN_08019f38  val=0x63
+  +014 SWEVT                R=2   W=2   funcs=FUN_08019f38
+  +004 UNKNOWN+0x4          R=4   W=4   funcs=FUN_08019f38
+  +044 UNKNOWN+0x44         R=2   W=2   funcs=FUN_08019f38
+
+== USART1 ==
+  +008 BAUDR                R=1   W=1   funcs=main
+  +00c CTRL1                R=3   W=3   funcs=main
+  +010 CTRL2                R=1   W=1   funcs=main
+
+== USBFS ==
+  +050 BUFTBL               R=15  W=0   funcs=FUN_0802f47c,FUN_0802f80c,USBFS_L_CAN1_RX0_IRQHandler
+  +060 CFG                  R=4   W=4   funcs=display_handler_21,key_handler_08,main,shutdown_or_poweroff
+  +040 CTRL                 R=4   W=4   funcs=display_handler_21,key_handler_08,main,shutdown_or_poweroff
+  +000 EPT0                 R=48  W=38  funcs=FUN_0802f47c,FUN_0802f80c,USBFS_L_CAN1_RX0_IRQHandler,usb_ep_config  val=0x3f0f,0x80c0,0x400
+  +004 EPT1                 R=9   W=9   funcs=FUN_0801f1d0,FUN_0801f9ac,FUN_0801faf4
+  +3fe UNKNOWN+0x3fe        R=1   W=0   funcs=FUN_0802f80c
+  +400 UNKNOWN+0x400        R=1   W=0   funcs=FUN_0802f80c
+  +402 UNKNOWN+0x402        R=1   W=0   funcs=FUN_0802f80c
+  +404 UNKNOWN+0x404        R=2   W=2   funcs=FUN_0802f80c
+  +406 UNKNOWN+0x406        R=1   W=0   funcs=FUN_0802f80c
+  +408 UNKNOWN+0x408        R=1   W=3   funcs=FUN_0802f47c,FUN_0802f80c
+  +40c UNKNOWN+0x40c        R=3   W=0   funcs=USBFS_L_CAN1_RX0_IRQHandler
+
+== WDT ==
+  +000 CMD                  R=0   W=4   funcs=TMR8_OVF_TMR13_IRQHandler,main  val=0xaaaa,0x5555,0xcccc
+  +004 DIV                  R=1   W=1   funcs=main
+  +008 RLD                  R=0   W=1   funcs=main  val=0x4e1
+
+== XMC ==
+  +220 EXT1                 R=2   W=2   funcs=main
+
+== XMC_BANK1 ==
+  +1fffe mmio                 R=0   W=73  funcs=FUN_08009268,FUN_08015ae4,FUN_08015b44,FUN_080317b4,display_handler_00,main  vals=17x
+  +20000 mmio                 R=1   W=218 funcs=FUN_08009268,FUN_08015acc,FUN_08015ae4,FUN_08015b38,FUN_080317b4,display_handler_00,main  vals=44x
+  +848 mmio                 R=1   W=0   funcs=task_osc
+  +80c mmio                 R=1   W=0   funcs=task_osc
+
+wrote notes/peripheral-access.txt (2157 accesses)
