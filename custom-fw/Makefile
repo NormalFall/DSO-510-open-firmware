@@ -6,6 +6,7 @@ CC      := $(CROSS)gcc
 OBJCOPY := $(CROSS)objcopy
 OBJDUMP := $(CROSS)objdump
 SIZE    := $(CROSS)size
+NM      := $(CROSS)nm
 
 BUILD   := build
 PORT    ?= /dev/ttyACM0
@@ -40,7 +41,7 @@ CFLAGS  := -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 \
 LDFLAGS := -T dso510.ld -Wl,--gc-sections -Wl,-Map=$(TARGET).map \
            -specs=nano.specs -specs=nosys.specs
 
-.PHONY: all clean size disasm update
+.PHONY: all clean size disasm update report
 
 all: $(TARGET).bin $(TARGET).hex size
 
@@ -71,6 +72,27 @@ $(TARGET).hex: $(TARGET).elf
 
 size: $(TARGET).elf
 	$(SIZE) $<
+
+# Volatile build facts: image size, SHA-256, section sizes, .ramfunc range and
+# free RAM.  This target is the single source of truth for those numbers -
+# documentation and commit messages should point here instead of copying them.
+report: $(TARGET).bin $(TARGET).elf
+	@set -e; \
+	bin=$(TARGET).bin; elf=$(TARGET).elf; \
+	git=$$(git -C "$(CURDIR)/.." describe --always --dirty 2>/dev/null || echo unknown); \
+	sym() { $(NM) "$$elf" | awk -v s="$$1" '$$3==s {print $$1}'; }; \
+	sz=$$(stat -c%s "$$bin"); \
+	ramf=$$(sym _sramfunc); eramf=$$(sym _eramfunc); \
+	ebss=$$(sym _ebss); estk=$$(sym _estack); \
+	printf 'git      : %s\n' "$$git"; \
+	printf 'image    : %s\n' "$$bin"; \
+	printf 'size     : %s bytes (0x%X)\n' "$$sz" "$$sz"; \
+	printf 'sha256   : %s\n' "$$(sha256sum $$bin | cut -d' ' -f1)"; \
+	printf 'sections :\n'; $(SIZE) "$$elf"; \
+	printf 'ramfunc  : 0x%s..0x%s\n' "$$ramf" "$$eramf"; \
+	printf 'bss end  : 0x%s\n' "$$ebss"; \
+	printf 'stack top: 0x%s\n' "$$estk"; \
+	printf 'free ram : %d bytes\n' $$(( 0x$$estk - 0x$$ebss ))
 
 disasm: $(TARGET).elf
 	$(OBJDUMP) -d -S $< | less

@@ -48,6 +48,11 @@ there still prints on both consoles.
 | `gui`  | 1 | 2 KiB | 320x240 framebuffer redraw (notification or 1 s timeout) |
 | `IDLE` | 0 | 0.75 KiB | `wfi` |
 
+Priorities and stack sizes are compile-time constants in
+`include/dso510_rtos.h`, alongside `configTOTAL_HEAP_SIZE`.  Their *actual*
+consumption is not written down anywhere: `tasks` prints each task's remaining
+stack and `info` prints the free/minimum heap, so measure before resizing.
+
 Queues, notifications and one mutex (`ui_state_t`) connect the tasks:
 
 - the key task posts `KEY_EVENT_*` items to a queue drained by `console`;
@@ -64,36 +69,45 @@ priority 6 (below `configMAX_SYSCALL_INTERRUPT_PRIORITY`) and never calls a
 kernel API; it only fills the CDC rings.
 
 Console diagnostics: `info` prints uptime, heap free/minimum and the DMA
-fallback state, `tasks` prints the live FreeRTOS task table (state, priority,
-stack high-water mark).
+state, `tasks` prints the live FreeRTOS task table (state, priority, stack
+high-water mark), `dacdbg`/`dacrate` cover the DAC DMA path.
 
 ## Build
 
 From this directory, in the repository's `nix develop` shell:
 
 ```sh
-make
+make          # build/dso510-custom.{elf,bin,hex,map}
+make report   # image size + SHA-256, section sizes, .ramfunc range, free RAM
 ```
 
-Outputs:
+`make report` is the single source of truth for the numbers that change with
+every commit.  They are deliberately **not** written into this README or
+`AGENTS.md` - if you need them (release notes, review thread, bug report),
+run the target instead:
 
 ```text
-build/dso510-custom.elf
-build/dso510-custom.bin          <- raw image (37,012 bytes = 0x9094)
-build/dso510-custom.hex
-build/dso510-custom.map
+git      : <describe --always --dirty>
+image    : build/dso510-custom.bin
+size     : NNNNN bytes (0xNNNN)
+sha256   : 0000...
+sections :   text ... data ... bss ...
+ramfunc  : 0x20000...
+bss end  : 0x2000...
+stack top: 0x20038000
+free ram : NNNNN bytes
 ```
 
 The image is written exactly as linked: it is **not** padded to the stock app
 size (`0x45480`).  Neither the vendor IAP loader nor the in-app updater looks
-at the image length, so nothing needs the full-size file.  The tail of the app
-region (`0x0800E000..0x0804C480` for the current build) simply keeps whatever
-was there before.
+at the image length, so nothing needs the full-size file; the tail of the app
+region simply keeps whatever was there before.
 
-The image is about 35 KiB (the kernel adds ~11 KiB) and SRAM use is
-~174 KiB: 153 KiB framebuffer, 16 KiB FreeRTOS heap, task/queue state.
-The linker script reserves `0x08007000..0x08067000` for the application; the
-original app uses only up to `0x0804C480`.
+Memory is dominated by the 320x240 16-bit framebuffer (~150 KiB), plus the
+16 KiB FreeRTOS heap and the task/queue state; `make report` prints the exact
+total and what is left.  The linker script reserves
+`0x08007000..0x08067000`; the original app uses only up to `0x0804C480`.
+The kernel itself costs roughly 10 KiB of flash.
 
 ## Flash
 
@@ -434,9 +448,10 @@ Two details that were wrong until they were measured on hardware:
   flexible mode on DMA1 C7 (TMR4 overflow, id `0x4F`).
 
 `info` and `selftest` show `dma: running`, and `dacrate` times a one-shot 64K
-transfer to report the request rate (65535 in 655 ms -> `100053 Hz`).  If the
-counter still does not move, the `house` task falls back to stepping the DAC
-from software (a slow sine), and `dacdbg` prints the TMR6/DAC/DMA2 registers.
+transfer to report the request rate (it should match the TMR6 update rate,
+~100 kHz).  If the counter still does not move, the `house` task falls back to
+stepping the DAC from software (a slow sine), and `dacdbg` prints the
+TMR6/DAC/DMA2 registers.
 
 ## Safety
 

@@ -153,12 +153,14 @@ python3 tools/re/fw-vectors.py
 
 ## Custom firmware
 
-`custom-fw/` is a small, buildable bare-metal image linked at `0x08007000`.
+`custom-fw/` is a small, buildable FreeRTOS-based image linked at
+`0x08007000` (kernel, tasks and IPC are described in `custom-fw/README.md`).
 It has been verified on hardware: cold-boot LCD init works after configuring the
-XMC pin mux, and K1 powers the unit off through PD3.  The firmware exposes a
-USB CDC-ACM console (`/dev/ttyACM0`, 2e3c:5740) and a USART1 console on
-PA9/PA10 at 115200 8N1 (`help`, `info`, `flash`,
-`keys`, `lcd`, `sine on|off`, `buzzer off`, `scope`, `selftest`, `off`,
+XMC pin mux, K1 powers the unit off through PD3, and the in-app updater
+programs the application region and reboots into the new image.  The firmware
+exposes a USB CDC-ACM console (`/dev/ttyACM0`, 2e3c:5740) and a USART1 console
+on PA9/PA10 at 115200 8N1 (`help`, `info`, `tasks`, `flash`, `keys`, `lcd`,
+`sine on|off`, `buzzer off`, `scope`, `selftest`, `dacdbg`, `dacrate`, `off`,
 `iap hold`, `iapflag`, `update`, `dump`).  The reusable
 API lives in `custom-fw/include/dso510.h`; the external-ADC oscilloscope capture
 is in `custom-fw/src/dso510_scope.c` and streams CSV over the console.  The USB CDC console (`custom-fw/src/usb_serial.c`, using the AT32 USB device stack)
@@ -173,20 +175,22 @@ are untouched.  The host uploader is `custom-fw/tools/update.py` (or
 `make update PORT=/dev/ttyACM0`).  `iap hold` remains the physical-key fallback.
 The demo reproduces the recovered clock tree, prints over USART1 (PA9), reads the W25Q64 ID over
 SPI3, scans the nine keys, drives the ST7789-class LCD through XMC, and outputs a 1 kHz
-sine on DAC1/PA4.  See `custom-fw/README.md` for the build/flash instructions.
+sine on DAC1/PA4 (TMR6 -> DMA2 C3).  See `custom-fw/README.md` for the
+build/flash instructions and for the task layout.
 
 ```sh
 cd custom-fw && make
-# build/dso510-custom.bin          -> raw image (0x6644 bytes, unpadded)
-# copy it to the IAP volume
+make report   # image size, SHA-256, section sizes, .ramfunc range, free RAM
+# build/dso510-custom.bin -> raw image, unpadded; copy it to the IAP volume
 
 # or, with Nix:
 nix build .#custom-fw
 ```
 
-## FreeRTOS architecture
+## Stock firmware: FreeRTOS architecture
 
-The application is a FreeRTOS application (`IDLE` and `Tmr Svc` strings are present).
+The shipping application is a FreeRTOS application (`IDLE` and `Tmr Svc`
+strings are present).
 `main` creates three application tasks, two software timers and four queue/semaphore objects:
 
 | Object | Entry / period | Priority / length | Stack / item size | RAM handle |

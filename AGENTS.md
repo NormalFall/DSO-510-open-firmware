@@ -4,41 +4,50 @@ Project goals, the bootloader/settings safety policy, and user-facing usage
 are in `README.md`.  This file records the technical invariants and workflows
 specific to coding agents.
 
-## Current known-good state
+## State, build facts and documentation conventions
 
-- Custom app runs from `0x08007000`.
-- **FreeRTOS build verified on hardware**: boots from the vendor IAP, USB CDC
-  enumerates, `tasks` shows 5 tasks, `flash`/`selftest`/`scope` pass, LCD shows
-  `DSO-510 RTOS`.
-- **DAC DMA works** (fixed in this revision): `info`/`selftest` report
-  `dma: running`, and `dacrate` measures 65535 transfers in 655 ms
-  (`-> 100053 Hz`), i.e. TMR6 paces the DAC at its 100 kHz update rate and
-  the 100-sample table gives the intended 1 kHz sine on PA4.
-- **Both update paths verified in both directions** (RTOS -> bare-metal ->
-  RTOS), i.e. the updater hand-over works for images with and without the
-  `CONTROL.SPSEL` fix.
-- FreeRTOS-Kernel 11.1.0, Cortex-M4F port, `heap_4`, 1 kHz tick, 16 KiB heap;
-  all tasks/queues dynamically allocated.  `info` reports 6248 bytes heap free
-  (min-ever 6248) with the default stacks.
-- USB CDC console works: USB ID `2e3c:5740`, Linux `/dev/ttyACM*`, 115200 8N1.
-- `flash` reports `JEDEC ID: 0xEF4017`, `MID/Dev: 0xEF16`.
-- `selftest`: clock PASS, SPI flash PASS, scope PASS.
-- In-app updater works end-to-end (staged the image, CRC32, programmed app
-  region, rebooted, USB re-enumerated).
-- Current built image: `custom-fw/build/dso510-custom.bin`
-  SHA-256 `f4cd562cf76c1ad475ac9f78f6da16b919a0936d8c5ff52326b5aaa3a10e3537`
-  (37012 bytes = 0x9094, **not** padded to the stock 0x45480 size).
-- ELF: text 36608, data 404, bss 176884 (153 KiB framebuffer + 16 KiB RTOS
-  heap + task/queue state).  Free RAM above `.bss`: ~50 KiB.
-- `.ramfunc` (only `ram_program_app`) at `0x20000194..0x20000470`, copied by
-  `reset.S`.
-- Stack high-water marks on the default configuration (`tasks` command, in
-  words): console 288, gui 340, house 122, scope 463, IDLE 165.
-- Original stock app: `firmware/stock/APP_DSO-510_V2.0.5_250114.bin`,
-  size 0x45480, base 0x08007000,
-  SHA-256 `0afd2b1153f66920edfe763f714e3455751ee4d326d6dc852082a8e5c9394d28`.
-- Bootloader dump: `firmware/dumps/bootloader.bin` (0x08000000..0x08006FFF, 28672 bytes,
-  SHA-256 `92e35229490f74b86563c025729821898f06a372b69d9ac50d56ffc57e38a545`).
+No build output is written into prose.  Anything that changes with a commit is
+**generated** or **measured** instead:
+
+| Fact | How to get it |
+| --- | --- |
+| image size, SHA-256, text/data/bss, `.ramfunc` range, free RAM | `cd custom-fw && make report` |
+| free heap, DMA state | console `info` |
+| per-task stack high-water marks | console `tasks` |
+| DAC DMA request rate | console `dacrate` |
+| peripheral sanity | console `selftest`, `flash` |
+
+So after a change, do **not** edit numbers in `README.md`, `custom-fw/README.md`
+or this file: run `make report` and put the numbers in the commit message or
+the review thread if they matter.  Only these values are written down
+permanently:
+
+- Reference hashes of external artifacts (they never change):
+  - stock app `firmware/stock/APP_DSO-510_V2.0.5_250114.bin`,
+    0x45480 bytes at base 0x08007000,
+    SHA-256 `0afd2b1153f66920edfe763f714e3455751ee4d326d6dc852082a8e5c9394d28`.
+  - bootloader dump `firmware/dumps/bootloader.bin`
+    (0x08000000..0x08006FFF, 28672 bytes),
+    SHA-256 `92e35229490f74b86563c025729821898f06a372b69d9ac50d56ffc57e38a545`.
+- Hardware/register facts (pins, bases, magic values) in the sections below.
+- The console command reference lives in `custom-fw/README.md`; the runtime
+truth is the `help` command.  This file only lists the commands that matter
+for agent workflows (see "Console" below).
+
+## What is verified on hardware
+
+Behavioural statements only - no sizes, no hashes:
+
+- The FreeRTOS image boots from the vendor IAP and enumerates as a CDC device
+  (`2e3c:5740`); the LCD shows the status page with a `DSO-510 RTOS` header.
+- `flash` returns `0xEF4017` / `0xEF16`; `selftest` reports clock, SPI flash
+  and scope PASS; `info` reports `dma: running`; `dacrate` reports a request
+  rate matching the TMR6 update rate (~100 kHz).
+- The in-app updater works end-to-end and the device re-enumerates within a
+  few seconds, in both directions (RTOS image <-> bare-metal helper image).
+  This exercises the `CONTROL.SPSEL` hand-over for old and new images.
+- The DAC DMA path (TMR6 -> DMA2 C3 -> DAC1) is live and produces the 1 kHz
+  sine on PA4 instead of the software fallback.
 
 ## Agent-specific invariants
 
@@ -111,9 +120,13 @@ nix develop
 
 cd custom-fw
 make                 # build/dso510-custom*.bin/.hex/.elf
+make report          # size/hash/sections/.ramfunc/free RAM + git describe
 make update PORT=/dev/ttyACM0
 # or: python3 tools/update.py --port /dev/ttyACM0 build/dso510-custom.bin
 ```
+
+`make report` is also the answer to "what changed in the image?": run it
+before and after a change instead of writing numbers into documentation.
 
 Nix build from the repository root:
 
@@ -132,8 +145,8 @@ with `make` has no such restriction.
 
 The app receives the image over USB CDC, stages it in the W25Q64 at
 `0x400000`, verifies CRC32, validates the vector table, then a RAM-resident
-routine erases/programs only `0x08007000..0x0800D800` (the image, rounded up to
-2 KiB) and jumps to the new app.
+routine erases/programs only the application area starting at `0x08007000`
+(the image rounded up to the next 2 KiB) and jumps to the new app.
 
 ```sh
 cd custom-fw
@@ -257,40 +270,35 @@ IDLE     prio 0  0.75 KiB wfi
 Important linker/startup details:
 
 - App link base `0x08007000`; vector table at the start.
-- `.ramfunc` is linked at RAM `0x20000194..0x20000464` and copied from flash
-  by `reset.S`.  It contains `ram_program_app`, which must not call any
-  flash-resident function.  It only uses raw SPI3/GPIO/flash registers.
-- BSS starts after `.ramfunc`; the GUI framebuffer is ~153 KiB, the FreeRTOS
-  heap is 16 KiB, total BSS ~173 KiB.
+- `.ramfunc` is linked in RAM and copied from flash by `reset.S`; the symbols
+  are `_sramfunc`/`_eramfunc` (`make report` prints the current range).  It
+  contains `ram_program_app`, which must not call any flash-resident
+  function - only raw SPI3/GPIO/flash register access.
+- BSS starts after `.ramfunc`.  It is dominated by the 320x240x2 framebuffer
+  (~150 KiB) plus the 16 KiB FreeRTOS heap and the task/queue state; run
+  `make report` for the current total and the remaining RAM.
 - `.noinit` holds the boot counter shown in the LCD header as `boot N`
   (owned by `app_tasks.c`).
 
-## Console commands
+## Console
+
+The runtime truth is the `help` command; the full reference is in
+`custom-fw/README.md`.  Console is available on USB CDC (`/dev/ttyACM*`,
+115200 8N1) and on USART1 PA9 TX / PA10 RX (`uart_putc` writes to both).
+
+Agent-relevant commands:
 
 ```text
-help        command list
-info        uptime, last key, charger, DMA, heap free/min ever
-tasks       FreeRTOS task table (state/prio/stack high-water)
-flash       read W25Q64 JEDEC/MID (must be EF4017/EF16)
-keys        raw state of keys 1..9
-lcd         re-init LCD and redraw the status page
-sine on     start DAC sine
-sine off    stop DAC sine
-buzzer off  silence the buzzer
-scope [n] [hz]  capture external ADC and print CSV
-selftest    run peripheral checks
-off         power off (PD3 low)
-iap hold    reset and wait for OK-held (physical key fallback)
-iapflag     show the bootloader flag at 0x08006800
-dump [a] [n] hex dump internal flash (default 0x08000000 0x7000)
-dacdbg      dump TMR6/DAC/DMA2 C3 registers (diagnostic)
-dacrate     measure the DAC DMA request rate (expect ~100 kHz)
-locktest    verify PD13 GPIO write-protect behavior (diagnostic)
+info        uptime, DMA state, heap free/min-ever
+tasks       5 tasks + state/prio/stack high-water marks
+flash       W25Q64 JEDEC/MID (must be EF4017/EF16)
+selftest    clock / SPI flash / scope / DAC-DMA checks
+scope [n] [hz]  capture external ADC, prints CSV
+dacdbg      TMR6/DAC/DMA2 C3 register dump
+dacrate     DAC DMA request rate (expect ~100 kHz)
+dump [a] [n]    hex dump internal flash
 update <len> <crc32>  stage and program a new app image
 ```
-
-The console is available on USB CDC (`/dev/ttyACM*`, 115200 8N1) and on
-USART1 PA9 TX / PA10 RX.  `uart_putc` writes to both.
 
 ## Debugging notes / gotchas
 
@@ -391,16 +399,17 @@ scope 512 100000
 help
 ```
 
-After boot the console must print:
+After boot the console must print a banner ending in a line like
 
 ```text
-FreeRTOS V11.1.0: 4 application tasks, 7120 bytes heap free
+FreeRTOS V11.1.0: N application tasks, H bytes heap free
 ```
 
-(four tasks; the idle task is created by `vTaskStartScheduler()`, so `tasks`
-later lists five and `info` reports 6248 bytes free), and the LCD header reads
-`DSO-510 RTOS`.  An in-app update must then re-enumerate the CDC device within
-a few seconds — if it does not, the `CONTROL.SPSEL` hand-over is broken.
+(the idle task is created by `vTaskStartScheduler()`, so `tasks` later lists
+one more task than this line, and `info` reports a slightly smaller free
+heap).  The LCD header reads `DSO-510 RTOS`.  An in-app update must then
+re-enumerate the CDC device within a few seconds - if it does not, the
+`CONTROL.SPSEL` hand-over is broken.
 
 A successful in-app update prints:
 

@@ -57,12 +57,30 @@ nix develop
 
 cd custom-fw
 make
+make report   # image size, SHA-256, sections, .ramfunc range, free RAM
 make update PORT=/dev/ttyACM0
 ```
 
 The updater streams a CRC32-checked image over USB CDC, stages it in the
 W25Q64, and programs only the application region.  See
 `custom-fw/README.md` for the protocol and recovery details.
+
+## Documentation conventions
+
+Prose is deliberately free of build outputs, so a normal commit does not have
+to touch the docs:
+
+- **Values that change per commit** (image size, SHA-256, section sizes,
+  `.ramfunc` range, free RAM) come from `cd custom-fw && make report`.
+- **Runtime values** (free heap, task stack high-water marks, DAC DMA rate,
+  flash ID) come from the console: `info`, `tasks`, `dacrate`, `flash`.
+- **Only stable facts are written down**: hardware addresses and pin maps,
+  the external reference artifacts in `firmware/`, protocol constants and the
+  safety policy above.
+- The console command reference lives in `custom-fw/README.md`; the runtime
+  truth is the `help` command.
+
+`AGENTS.md` repeats this rule for coding agents.
 
 ## Licensing
 
