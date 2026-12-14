@@ -124,8 +124,8 @@ Behavioural statements only - no sizes, no hashes:
   when the probe is on the CAL output.
 - The interactive `test` page renders (header `DSO-510 TEST`), the 4x2 button
   grid (RUN..LEFT; PWR is excluded because it powers the device off) lights up
-  as presses arrive, the probe-calibration wizard starts on a HOLD event
-  (OK held for `KEY_HOLD_MS`, 2 s; a tap only counts for button coverage)
+  as presses arrive, the probe-calibration wizard starts once OK has been held
+  for `KEY_HOLD_MS` (2 s; a tap only counts for button coverage)
   and reports FAIL/PASS from real captures, and both `test exit` and the
   physical MODE+OK chord return to the status page unchanged.  `shot` +
   `tools/screenshot.py` reproduce both pages pixel-exactly, which is how the
@@ -181,7 +181,7 @@ Behavioural statements only - no sizes, no hashes:
   (`PendSV_Handler`) and 15 (`SysTick_Handler`).  `xPortStartScheduler()`
   asserts the first two at boot.
 - Only the `console` task writes to the consoles (UART or USB CDC).  Other
-  tasks post events (`key_event_t`) or shared state; this keeps command
+  tasks post events (`input_event_t`) or shared state; this keeps command
   output from interleaving.  The one deliberate exception is the one-shot
   `DMA2 C3 : running` / `... falling back ...` line the `siggen` task prints
   when its DMA verdict changes (it came from the `house` task before the
@@ -207,28 +207,49 @@ Behavioural statements only - no sizes, no hashes:
   /`siggen_set_duty()` (safe from any task, its own mutex, never the ui lock).
   `siggen_debug_dump()`/`siggen_rate_test()` print, so the console task is
   their only caller.
-- The `buttons` task (`src/page/app_debug.c`) is the only pin poller that
-  produces input events: every 10 ms it calls `keys_scan()` for debounced
-  press edges and reads the raw pins (`key_is_down()`) for releases, holds
-  and the long press, and posts
-  `key_event_t` events to one queue (`app_key_receive()`).  Event kinds:
-  PRESS, RELEASE, HOLD (`KEY_HOLD_MS`, 2 s), LONG_PRESS (`KEY_LONG_MS`,
-  3 s) and CHORD (MODE+OK went down together).  HOLD and LONG_PRESS are
-  suppressed while the MODE+OK chord is down.  The console task is the only
+- The input service (`src/input/input.c`, header `input.h`; deliberately not
+  in `src/dso510/`) is the only pin poller that produces input events: every
+  10 ms its task calls `keys_scan()` for debounced press edges and reads the
+  raw pins (`key_is_down()`) for releases, and posts `input_event_t` items to
+  one queue (`input_receive()`).  Event kinds are **edges only**: PRESS,
+  RELEASE and CHORD (MODE+OK went down together).  There is no hold/long-press
+  event: every event carries `down_ms` (the timestamp of the press it belongs
+  to), `t_ms` (when the event was produced) and `held_ms` (the press length, 0
+  for PRESS), and the live state is readable from any task with
+  `input_press_ms()` / `input_held_ms()` / `input_key_down()` /
+  `input_chord_down()`.  Consumers derive gestures themselves; the module
+  never takes the ui lock and never redraws.  The console task is the only
   consumer: it owns the policy (page toggle, reset, test start) and all
   console output.  Do not scan the pins from the console, the GUI or the test
   page again - add an event instead.  Raw state stays readable through
-  `key_is_down()` (GUI, `keys`, `selftest`) and `app_key_flush()` empties the
+  `key_is_down()` (GUI, `keys`, `selftest`) and `input_flush()` empties the
   queue between tests (`keys flush`, `test reset`, page switches).  **One
   deliberate exception:** while the generator loop test runs, the console task
   is inside `test_loop_run()`, so the run drains the queue itself
   (`test_loop_cancel_requested()` in `src/page/app_test.c`) between cases to
-  keep the 16 slots from filling and to see the cancel hold.  It forwards
-  PRESS events to `app_test_key()` (button coverage) and drops everything else
-  on purpose - do not add page switches or resets there.
+  keep the 16 slots from filling and to see the cancel.  It forwards PRESS
+  events to `app_test_key()` (button coverage) and drops everything else on
+  purpose - do not add page switches or resets there.
+- **Hold and long-press are console policy, not input events.**
+  `console_key_gestures()` in `src/main.c` runs on the console's 1 ms tick:
+  for each key it compares `millis() - input_press_ms(key)` against
+  `KEY_HOLD_MS` (2 s, `app_test_hold()`) and `KEY_LONG_MS` (3 s, reset) and
+  remembers the press timestamp that already fired each gesture, so a gesture
+  happens **once per press while the key is still down** and re-arms on the
+  next press.  Both thresholds are skipped while `input_chord_down()` (MODE+OK)
+  so holding the chord never starts a test or resets.  Keep new time-based
+  gestures (hold-to-repeat scrolling, ...) in that loop and keep them
+  timestamp-keyed; do not re-add a hold event to the input module.  A press
+  that starts *and* ends while the console is blocked in a command (`scope`, a
+  test run, the updater) never reaches that loop, so `RELEASE` runs
+  `console_gesture_on_release()` and applies the same thresholds to the event's
+  `held_ms` - without it a hold whose `KEY_HOLD_MS` point fell inside a capture
+  was silently dropped and the button looked dead.  A `CHORD` marks both keys'
+  presses as handled (it owns their holds), so releasing a long MODE+OK cannot
+  fall through to "run the probe calibration".
 - **PWR (K1/PD2) is not an event.**  The pin is EXINT2 (IOMUX EXINT source 3
   = port D, falling edge, NVIC IRQ 8 at priority 0).  `power_key_init()` sets
-  it up but leaves the line disabled; the `buttons` task calls
+  it up but leaves the line disabled; the `input` task calls
   `power_key_arm()` only after the pin has been seen released for 20 ms, so
   the press and release bounce while powering on cannot shut the board down
   again.  `EXINT2_Handler()` does the shutdown directly and must stay
@@ -270,27 +291,30 @@ Behavioural statements only - no sizes, no hashes:
 - The button-coverage test covers keys 2..9 only (`TEST_KEY_MASK` 0x03FC);
   PWR is excluded because pressing it powers the device off, so it can never
   be part of a coverage pass.
-- MODE+OK (keys 5+8) toggles the status and test pages.  The buttons task
-  posts one CHORD event when both are down (either press order works) and
-  suppresses HOLD/LONG_PRESS for that pair, so holding the chord never starts
-  a test or resets the device.  The console handles the CHORD event and the
-  page switch flushes the event queue.  `app_test_active()` is true for both
-test pages, so a chord on the loop-test progress page leaves to the status
+- MODE+OK (keys 5+8) toggles the status and test pages.  The input task
+  posts one CHORD event when both are down (either press order works) and the
+  console skips the hold/long-press thresholds while `input_chord_down()`, so
+  holding the chord never starts a test or resets the device.  The console
+  handles the CHORD event and the page switch flushes the event queue.
+  `app_test_active()` is true for both
+  test pages, so a chord on the loop-test progress page leaves to the status
   page (a run cannot be interrupted that way - the console is inside it).
 - The test page (`src/page/app_test.c`) is driven by the console task only:
   `app_test_key()` is called for PRESS (button coverage, plus the OK press
-  that closes the loop-test page) and `app_test_hold()` for the HOLD event of
-  RUN/OK (it runs the calibration or the loop test), and its captures go
+  that closes the loop-test page) and `app_test_hold()` for a RUN/OK/DOWN press
+  the console has seen held for `KEY_HOLD_MS` (it runs the calibration, the
+  loop test or the trigger test), and its captures go
   through `app_scope_capture()` so the `scope` task stays the only owner of
   TMR4/DMA1.  `app_test_draw()` and `app_test_draw_run()` are called from the
   `gui` task only.  Do not call `dso510_scope_capture()` directly from the test
   code, and do not run a capture while holding the ui mutex (the GUI would
   freeze).
-- A HOLD event starts the test **while the key is still down**; the buttons
-  task posts it once per press, so holding longer does not repeat it.  The
-  action is evaluated with `test_key_action()` at HOLD time (a test that is
+- A hold starts the test **while the key is still down**: the console's
+  gesture loop fires once per press (keyed by the press timestamp), so holding
+  longer does not repeat it.  The
+  action is evaluated with `test_key_action()` at that moment (a test that is
   already running is skipped) and executed by `test_key_execute()`.  On the
-  test page the console ignores LONG_PRESS: that page exercises the buttons,
+  test page the console ignores the long press: that page exercises the buttons,
   so the 3 s reset escape is parked there (`iap hold`, the other pages and PWR
   still work).  `test key <n>` cannot hold a physical pin, so
   `app_test_key_inject()` behaves like a completed hold and starts the test
@@ -322,17 +346,20 @@ test pages, so a chord on the loop-test progress page leaves to the status
   range, generator settings and probe calibration are restored and the run
   prints `loop test cancelled, N/8 waveforms measured`.  Dismissing arms
   `test_state_t.ignore_ok_hold_until` (`KEY_HOLD_MS + 500 ms`) because the
-  dismissing press is still down and would otherwise post a HOLD two seconds
+  dismissing press is still down and the console's hold policy would otherwise
+  fire its `KEY_HOLD_MS` gesture two seconds
   later, which on the test page means "run the probe calibration".  Keep that
   guard when changing the page flow.  A healthy run is over in about a second,
   i.e. shorter than `KEY_HOLD_MS`, so an **OK press** cancels
-  (`test_loop_cancel_requested()` takes the PRESS event it drains; the 2 s HOLD
-  event cancels too, for a run that drags) and a cancel **returns to the page
+  (`test_loop_cancel_requested()` takes the PRESS event it drains; it also
+  checks `input_held_ms(KEY_OK)` against `KEY_HOLD_MS` for a run that drags,
+  because the console's gesture loop is blocked during the run) and a cancel
+  **returns to the page
   the test was started from** instead of parking on the progress page - the
   partial verdicts survive in `ui_state_t.test.loop` for `test report`.  Do not
   turn the cancel back into a hold requirement: at 2 s it can never complete
   inside a healthy run.
-- The **trigger test** (`app_test_trigger_run()`, HOLD DOWN or `test trig`)
+- The **trigger test** (`app_test_trigger_run()`, hold DOWN or `test trig`)
   is the DAC-as-trigger-source check: it saves/restores the generator, the
   front-end range and the probe calibration, programs a 1 kHz / 20 % square
   (`TEST_TRIG_DUTY`), captures once and runs the capture through
@@ -571,12 +598,15 @@ custom-fw/
     font5x7.h/.c               Adafruit-GFX 5×7 font (BSD)
     update.h/.c                W25Q staging + CRC32 + RAM programmer
   src/page/                    pages + shared UI state
-    dso510_rtos.h              RTOS task layout, ui_state_t, page APIs
-    app_debug.c                console/scope/buttons/house/siggen/GUI task
-                               bodies, button event queue, ui_state_t, status
-                               page
+    dso510_rtos.h              RTOS task layout, ui_state_t, page APIs,
+                               hold thresholds (KEY_HOLD_MS/KEY_LONG_MS)
+    app_debug.c                console/scope/house/siggen/GUI task bodies,
+                               ui_state_t, status page
     app_test.c                 interactive test page: button coverage and
                                the probe-calibration measurement
+  src/input/                   key input service (app layer, not board layer)
+    input.h/.c                 10 ms scan, debounce, press timestamps,
+                               PRESS/RELEASE/CHORD event queue
   include/                     kernel/USB configuration headers
     FreeRTOSConfig.h           kernel configuration (240 MHz, 1 kHz, 16 KiB heap)
     usb_serial.h               USB CDC console API
@@ -600,7 +630,7 @@ Task layout (see `src/page/dso510_rtos.h`):
 ```text
 console  prio 4  3 KiB    USB/USART console, updater loop (only console writer)
 scope    prio 3  2 KiB    owns TMR4 + DMA1 C7, queue-driven captures
-buttons  prio 2  1 KiB    10 ms key scan -> press/release/hold/long/chord queue
+input    prio 2  1 KiB    10 ms key scan -> PRESS/RELEASE/CHORD queue
 house    prio 2  1.25 KiB 1 s battery sample (ADC1)
 siggen   prio 2  1 KiB    supervises DAC1/TMR6/DMA2 C3, software fallback
 gui      prio 1  2 KiB    framebuffer redraw on notify or 1 s timeout
@@ -631,7 +661,7 @@ Agent-relevant commands:
 ```text
 info        uptime, DMA state, heap free/min-ever
 tasks       7 tasks + state/prio/stack high-water marks
-keys [flush]  raw pin state of each button / drop queued button events
+keys [flush]  raw pin state of each button / drop queued input events
 flash       W25Q64 JEDEC/MID (must be EF4017/EF16)
 selftest    clock / SPI flash / battery / scope / DAC-DMA checks (probes the
             generator path and restores its on/off state)

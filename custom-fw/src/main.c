@@ -6,11 +6,15 @@
  *
  *   console  prio 4  USB CDC / USART1 command line + in-app updater
  *   scope    prio 3  TMR4 + DMA1 channel 7 capture engine
- *   house    prio 2  key scan, long press, DAC supervision
+ *   input    prio 2  key scan + debounce -> press/release events
+ *   house    prio 2  battery sampling (ADC1)
+ *   siggen   prio 2  DAC1/TMR6/DMA2 C3 supervision
  *   gui      prio 1  ST7789 framebuffer redraw
  *
  * The console is the only writer to the serial ports, so the other tasks post
  * events (keys) or state (scope results, GUI dirty flags) instead of printing.
+ * The input service (src/input/) reports raw edges with timestamps; the hold
+ * and long-press gestures below are console policy built on top of them.
  *
  * Console commands: help, info, flash, keys, lcd, siggen, sine on|off,
  * buzzer off, scope, battery, test, selftest, tasks, off, iap hold, iapflag,
@@ -25,6 +29,7 @@
 #include "battery.h"
 #include "buzzer.h"
 #include "siggen.h"
+#include "input.h"
 #include "dso510_rtos.h"
 #include "usb_serial.h"
 #include "update.h"
@@ -519,7 +524,7 @@ static void handle_command(const char *cmd)
       arg++;
     }
     if (strcmp(arg, "flush") == 0) {
-      app_key_flush();
+      input_flush();
       uart_puts("keys: event queue flushed\r\n");
     } else if (*arg != '\0') {
       uart_puts("keys: usage: keys [flush]\r\n");
@@ -674,6 +679,80 @@ static void handle_command(const char *cmd)
 }
 
 /* ------------------------------------------------------------------ */
+/* Key gesture policy (console task only)                             */
+/* ------------------------------------------------------------------ */
+/* The input service (src/input/) only reports edges: PRESS / RELEASE / CHORD,
+ * each with the timestamp of the press it belongs to.  What a hold means is
+ * decided here, on the console's 1 ms tick, so it still fires while the key is
+ * down instead of only on the release.  A gesture is remembered by the press
+ * timestamp that triggered it, which makes it fire exactly once per press and
+ * re-arm on the next one.  Extend this loop for anything time-based (a
+ * hold-to-repeat scroll would live here too: see input_held_ms()). */
+static uint32_t s_hold_ms[KEY_LEFT + 1];
+static uint32_t s_long_ms[KEY_LEFT + 1];
+
+/* The test page needs long holds (and exercises the buttons), so the 3 s reset
+ * escape is parked there.  `iap hold` still works. */
+static void console_long_press(int key)
+{
+  if (app_test_active()) {
+    return;
+  }
+
+  uart_printf("\r\nLong press on %s -> reset\r\n", key_name(key));
+  delay_ms(50);
+  system_reset();
+}
+
+static void console_key_gestures(void)
+{
+  /* MODE+OK is a gesture of its own: holding the chord must never start a test
+   * or reset the device, so neither threshold is evaluated while it is down. */
+  if (input_chord_down()) {
+    return;
+  }
+
+  for (int key = KEY_RUN; key <= KEY_LEFT; key++) { /* PWR is an EXINT */
+    uint32_t down = input_press_ms(key);
+    if (down == 0u) {
+      s_hold_ms[key] = 0u;
+      s_long_ms[key] = 0u;
+      continue;
+    }
+
+    uint32_t held = millis() - down;
+    if (held >= KEY_HOLD_MS && s_hold_ms[key] != down) {
+      s_hold_ms[key] = down;
+      (void)app_test_hold(key); /* prints its own console line when it acts */
+    }
+    if (held >= KEY_LONG_MS && s_long_ms[key] != down) {
+      s_long_ms[key] = down;
+      console_long_press(key);
+    }
+  }
+}
+
+/* Catch a gesture that the tick loop above could not see.
+ *
+ * The console is single-threaded: while it is inside a capture, a test run or
+ * the updater, nobody evaluates the thresholds, so a press that started and
+ * ended in that window would lose its hold/long-press.  The release event
+ * carries the press length, so it is caught here instead - same thresholds,
+ * same once-per-press rule (keyed by the press timestamp). */
+static void console_gesture_on_release(int key, uint32_t down_ms,
+                                      uint32_t held_ms)
+{
+  if (held_ms >= KEY_HOLD_MS && s_hold_ms[key] != down_ms) {
+    s_hold_ms[key] = down_ms;
+    (void)app_test_hold(key);
+  }
+  if (held_ms >= KEY_LONG_MS && s_long_ms[key] != down_ms) {
+    s_long_ms[key] = down_ms;
+    console_long_press(key);
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Console task                                                       */
 /* ------------------------------------------------------------------ */
 void app_console_task(void *arg)
@@ -693,20 +772,34 @@ void app_console_task(void *arg)
       continue;
     }
 
-    key_event_t ev;
-    while (app_key_receive(&ev)) {
+    input_event_t ev;
+    while (input_receive(&ev)) {
       switch (ev.kind) {
-      case KEY_EVENT_PRESS: {
+      case INPUT_EVENT_PRESS: {
+        /* `last_key` is display state: the GUI header shows it, and the input
+         * service itself never touches the ui snapshot. */
+        ui_state_t *ui = app_ui_lock();
+        ui->last_key = ev.key;
+        app_ui_unlock();
+        app_ui_refresh();
+
         int used = app_test_key(ev.key);
-        uart_printf("\r\nKEY %s  (t=%lu ms)%s\r\n> ", key_name(ev.key),
-                    (unsigned long)ev.t_ms, used ? " [test]" : "");
+        uart_printf("\r\nKEY %s down (t=%lu ms)%s\r\n> ", key_name(ev.key),
+                    (unsigned long)ev.down_ms, used ? " [test]" : "");
         break;
       }
-      case KEY_EVENT_HOLD:
-        (void)app_test_hold(ev.key); /* prints its own console line */
+      case INPUT_EVENT_RELEASE:
+        uart_printf("\r\nKEY %s up (held %lu ms)\r\n> ", key_name(ev.key),
+                    (unsigned long)ev.held_ms);
+        /* A hold/long press whose window fell inside a blocked console. */
+        console_gesture_on_release(ev.key, ev.down_ms, ev.held_ms);
         break;
-      case KEY_EVENT_CHORD:
-        /* MODE+OK: flip between the status and test pages. */
+      case INPUT_EVENT_CHORD:
+        /* MODE+OK: flip between the status and test pages.  The chord owns the
+         * holds of both keys: mark their presses as handled so releasing the
+         * pair later cannot fall through to "run the probe calibration". */
+        s_hold_ms[KEY_MODE] = s_long_ms[KEY_MODE] = input_press_ms(KEY_MODE);
+        s_hold_ms[KEY_OK] = s_long_ms[KEY_OK] = input_press_ms(KEY_OK);
         uart_printf("\r\nCHORD %s+%s\r\n", key_name(KEY_MODE),
                     key_name(KEY_OK));
         if (app_test_active()) {
@@ -716,22 +809,13 @@ void app_console_task(void *arg)
         }
         uart_puts("> ");
         break;
-      case KEY_EVENT_LONG_PRESS:
-        /* The test page needs long holds (and exercises the buttons), so the
-         * 3 s reset escape is parked there.  `iap hold` still works. */
-        if (app_test_active()) {
-          break;
-        }
-        uart_printf("\r\nLong press on %s -> reset\r\n", key_name(ev.key));
-        delay_ms(50);
-        system_reset();
-        break;
-      case KEY_EVENT_RELEASE:
       default:
-        /* Raw edge only: no consumer needs it yet. */
         break;
       }
     }
+
+    /* Hold / long-press policy on top of the raw edges. */
+    console_key_gestures();
 
     int ch = uart_getc();
     if (ch >= 0) {
@@ -796,7 +880,7 @@ int main(void)
   uart_printf("MID/Dev  : 0x%04lX\r\n", (unsigned long)flash_mid);
 
   keys_init();
-  power_key_init(); /* PD2 -> EXINT2; armed by the buttons task */
+  power_key_init(); /* PD2 -> EXINT2; armed by the input task */
 
   backlight_init();
   buzzer_init();
@@ -842,6 +926,9 @@ int main(void)
 
   /* Shared state / queues must exist before the tasks start. */
   app_ui_init();
+  if (input_init() != 0) {
+    uart_puts("input: failed to create the event queue\r\n");
+  }
   ui_state_t *ui = app_ui_lock();
   ui->flash_id = flash_id;
   ui->flash_mid = flash_mid;
@@ -849,8 +936,8 @@ int main(void)
   app_ui_unlock();
 
   create_task(app_gui_task, "gui", APP_STACK_GUI, APP_PRIO_GUI);
-  create_task(app_buttons_task, "buttons", APP_STACK_BUTTONS,
-              APP_PRIO_BUTTONS);
+  create_task(input_task, INPUT_TASK_NAME, INPUT_TASK_STACK,
+              INPUT_TASK_PRIO);
   create_task(app_house_task, "house", APP_STACK_HOUSE, APP_PRIO_HOUSE);
   create_task(app_siggen_task, "siggen", APP_STACK_SIGGEN, APP_PRIO_SIGGEN);
   create_task(app_scope_task, "scope", APP_STACK_SCOPE, APP_PRIO_SCOPE);

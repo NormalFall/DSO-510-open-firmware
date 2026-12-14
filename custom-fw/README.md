@@ -7,7 +7,8 @@ image.
 
 **Hardware status:** verified on a DSO-510.  Cold boot initialises the XMC pin
 mux and the LCD correctly, K1 powers the unit off via PD3, and the FreeRTOS
-build runs with all five tasks healthy (`tasks`: console/gui/house/scope/IDLE).
+build runs with all six application tasks healthy (`tasks`:
+console/gui/input/house/siggen/scope/IDLE).
 In-app updates were verified from the RTOS build to the bare-metal image and
 back, so both hand-over directions work.
 
@@ -44,20 +45,24 @@ there still prints on both consoles.
 | --- | --- | --- | --- |
 | `console` | 4 | 3 KiB | USB CDC + USART1 command line, **only** writer to the consoles, in-app updater loop |
 | `scope` | 3 | 2 KiB | owns TMR4 + DMA1 C7, captures on request, publishes the trace |
-| `buttons` | 2 | 1 KiB | 10 ms key scan; posts press/release/hold/long-press/chord events (PWR is EXINT2) |
+| `input` | 2 | 1 KiB | 10 ms key scan + debounce; posts PRESS/RELEASE/CHORD events with their press timestamp (PWR is EXINT2) |
 | `house` | 2 | 1.25 KiB | 1 s battery sample (owns ADC1) |
 | `siggen` | 2 | 1 KiB | supervises DAC1/TMR6/DMA2 C3 when it is running, software fallback if the DMA dies |
 | `gui`  | 1 | 2 KiB | 320x240 framebuffer redraw (notification or 1 s timeout) |
 | `IDLE` | 0 | 0.75 KiB | `wfi` |
 
 Priorities and stack sizes are compile-time constants in
-`src/page/dso510_rtos.h`, alongside `configTOTAL_HEAP_SIZE`.  Their *actual*
+`src/page/dso510_rtos.h`, alongside `configTOTAL_HEAP_SIZE` (the `input` task
+keeps its own pair in `src/input/input.h`).  Their *actual*
 consumption is not written down anywhere: `tasks` prints each task's remaining
 stack and `info` prints the free/minimum heap, so measure before resizing.
 
 Queues, notifications and one mutex (`ui_state_t`) connect the tasks:
 
-- the key task posts `KEY_EVENT_*` items to a queue drained by `console`;
+- the input task posts `INPUT_EVENT_PRESS` / `..._RELEASE` / `..._CHORD`
+  items to a queue drained by `console`; each event carries the timestamp of
+  the press it belongs to, so the console derives holds (`KEY_HOLD_MS`,
+  `KEY_LONG_MS`) from `input_press_ms()` instead of from special events;
 - `scope` receives `scope_request_t` items (buffer size + rate + requesting
   task) and replies with a task notification;
 - `gui` waits on a task notification (`refresh` / `reinit`) with a 1 s timeout
@@ -200,8 +205,10 @@ Board/library layer (`src/dso510/`, headers next to their sources):
 Pages and shared UI state (`src/page/`, headers next to their sources):
 
 - `src/page/dso510_rtos.h` — task layout, `ui_state_t`, page APIs
-- `src/page/app_debug.c` — console/scope/buttons/house/siggen/GUI tasks, the
-  button event queue, `ui_state_t`, status page
+- `src/page/app_debug.c` — console/scope/house/siggen/GUI tasks,
+  `ui_state_t`, status page
+- `src/input/input.c` + `input.h` — key input service: scan, debounce, press
+  timestamp and the PRESS/RELEASE/CHORD event queue
 - `src/page/app_test.c` — interactive test page: button coverage, probe
   calibration, generator loop test + its progress page (`APP_SCREEN_TEST_RUN`),
   and the DAC-driven trigger test
@@ -416,12 +423,13 @@ Buttons           4x2 grid of RUN UP DOWN MODE / AUTO RIGHT OK LEFT.  PWR is
                   left out on purpose: pressing it powers the device off.  A
                   button is green once it has been seen, and its frame lights
                   up while it is held.  "8/8" means every test button reached
-                  the event queue through the `buttons` task.
+                  the event queue through the `input` task.
 Probe calibration Hook the probe to the CAL output and **hold OK for ~2 s**.
-                  A short tap only marks the button as seen.  The buttons task
-                  posts one HOLD event when the key has been down for
-                  `KEY_HOLD_MS`, and the page runs the test from that event
-                  (once per press, so holding longer does not repeat it).  The
+                  A short tap only marks the button as seen.  The input task
+                  reports the press edge and its timestamp; the console task
+                  runs the test once that press has been down for
+                  `KEY_HOLD_MS` (once per press, so holding longer does not
+                  repeat it).  The
                   measurement
                   sweeps the ten front-end range codes, keeps the most
                   sensitive range that still has headroom to the ADC rails,
@@ -487,10 +495,10 @@ Loop test page    Starting the loop test switches the LCD to a page of its
                   because a complete run is shorter than the 2 s `KEY_HOLD_MS`
                   (eight cases of `LOOP_SETTLE_MS` plus one capture each, about
                   a second), so a 2 s hold could only ever arrive after the last
-                  case; the buttons task's HOLD event cancels as well, which is
-                  what stops a run that drags (missing probe, capture
-                  timeouts).  The OK press that closes the page cannot fall
-                  through to the probe calibration: a HOLD that belongs to it
+                  case; the run also checks the held OK itself, which is what
+                  stops a run that drags (missing probe, capture timeouts).
+                  The OK press that closes the page cannot fall
+                  through to the probe calibration: the hold that belongs to it
                   is swallowed for 2.5 s.
 ```
 
@@ -586,9 +594,10 @@ the ADC input floating - captures were noise near the bottom of the range and
 no probe signal ever arrived.  `frontend_init()` in `src/dso510/dso510.c` now applies
 the stock table (recovered from `FUN_08008834`) at boot.
 
-Every key press is still printed by the console task (`KEY OK (t=...) [test]`)
-so the button path and the LCD grid can be checked against each other.  The
-test page is drawn from `ui_state_t` under the ui mutex, so the GUI task keeps
+Every key edge is printed by the console task - `KEY OK down (t=8123 ms)` and
+`KEY OK up (held 1412 ms)` - so the input path and the LCD grid can be checked
+against each other, and how long a press lasted is visible without a scope.
+The test page is drawn from `ui_state_t` under the ui mutex, so the GUI task keeps
 redrawing while the console task performs the calibration captures.
 
 ## Buttons
@@ -622,7 +631,7 @@ turns off the PWM outputs, blanks the LCD, stops the DAC, and drives **PD3**
 low within microseconds.  PD3 is the power-hold / system-enable line: the
 stock `shutdown_or_poweroff()` at `0x0801B806` clears it and then halts.
 
-The EXINT line is armed by the `buttons` task only after the pin has been
+The EXINT line is armed by the `input` task only after the pin has been
 seen released for 20 ms, so holding PWR while powering the unit on does not
 immediately power it off again.  The console `off` command uses the same
 register-only shutdown path.
@@ -738,7 +747,7 @@ info        uptime, last key, charger, battery, DMA, heap state
 tasks       FreeRTOS task table (state/prio/stack high-water)
 flash       read W25Q64 JEDEC/MID
 keys        raw state of each button (PWR..LEFT), read straight from the pins
-keys flush  drop queued button events (press/release/hold/long/chord)
+keys flush  drop queued input events (press/release/chord)
 lcd         re-init LCD and redraw the status page
 update      stage and program a new app image (used by tools/update.py)
 sine on     start the generator (alias for 'siggen sine')
@@ -768,8 +777,8 @@ locktest    PD13 GPIO write-protect diagnostic
 
 `iap hold` drops the USB D+ pull-up, resets, and expects you to hold **OK** so
 the bootloader stays in IAP.  Holding any key except K1 for 3 seconds also
-resets the MCU (the key task posts an event and the console task performs the
-reset); hold OK through that reset to land in IAP.  Two exceptions never
+resets the MCU (the console task sees the press pass `KEY_LONG_MS` and resets);
+hold OK through that reset to land in IAP.  Two exceptions never
 reset: MODE+OK, which is the status/test page toggle, and any key on the test
 page, which exists to exercise the buttons and holds RUN/OK to start a test -
 use `iap hold` (or leave the page) to reset from there.

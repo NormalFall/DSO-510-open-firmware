@@ -1,14 +1,15 @@
 /*
  * RTOS application layer for the DSO-510 custom firmware.
  *
- * The firmware is split into five tasks:
+ * The firmware is split into six tasks:
  *
  *   console  (prio 4)  USB CDC + USART1 command line, owns all console output
  *                      and the in-app updater loop
  *   scope    (prio 3)  owns TMR4/DMA1 channel 7 and the ADC sample buffer;
  *                      captures are requested over a queue
- *   house    (prio 2)  10 ms key scan + long press + 1 s battery sample
- *                      (owns ADC1)
+ *   input    (prio 2)  key scan + debounce -> PRESS/RELEASE/CHORD events
+ *                      (src/input/input.c; prio/stack in input.h)
+ *   house    (prio 2)  1 s battery sample (owns ADC1)
  *   siggen   (prio 2)  supervises the DAC1/TMR6/DMA2 C3 signal generator
  *                      (src/dso510/siggen.c): confirms the DMA moves samples
  *                      and falls back to software stepping when it does not
@@ -30,10 +31,10 @@
 
 #include "cal.h"
 
-/* Task priorities (higher number = higher priority). */
+/* Task priorities (higher number = higher priority).  The input service has
+ * its own pair in src/input/input.h (INPUT_TASK_PRIO / INPUT_TASK_STACK). */
 #define APP_PRIO_CONSOLE 4
 #define APP_PRIO_SCOPE   3
-#define APP_PRIO_BUTTONS 2
 #define APP_PRIO_HOUSE   2
 #define APP_PRIO_SIGGEN  2
 #define APP_PRIO_GUI     1
@@ -41,7 +42,6 @@
 /* Stack sizes in words (4 bytes each). */
 #define APP_STACK_CONSOLE 768
 #define APP_STACK_SCOPE   512
-#define APP_STACK_BUTTONS 256
 #define APP_STACK_HOUSE   320
 #define APP_STACK_SIGGEN  320
 #define APP_STACK_GUI     512
@@ -70,14 +70,14 @@ typedef struct {
 /* ------------------------------------------------------------------ */
 /* The status page is the default; `test` switches to the test page and
  * `test exit` switches back.  The test page is driven by the physical keys
- * (through the house task), everything it needs lives in test_state_t so the
+ * (through the input service), everything it needs lives in test_state_t so the
  * GUI can draw a snapshot under the ui lock. */
 #define APP_SCREEN_STATUS 0u
 #define APP_SCREEN_TEST   1u
 /* Separate page for the generator loop test: it shows per-case progress while
  * the console task is busy inside the run, then "X/Y passed" and an OK prompt.
- * OK on that page returns to the page the test was started from; a 2 s OK hold
- * cancels a run that is still going.  See app_test.c. */
+ * OK on that page returns to the page the test was started from; an OK hold
+ * (KEY_HOLD_MS) cancels a run that is still going.  See app_test.c. */
 #define APP_SCREEN_TEST_RUN 2u
 
 #define TEST_KEY_MASK (0x03FCu) /* bits 2..9 = RUN..LEFT (PWR excluded) */
@@ -108,7 +108,7 @@ typedef struct {
    * explain a FAIL in `test report`; the GUI shows ok/no. */
   uint8_t why[TEST_LOOP_COUNT];
   /* Progress page (APP_SCREEN_TEST_RUN) state. */
-  uint8_t cancelled;     /* the run was cancelled with a 2 s OK hold */
+  uint8_t cancelled;     /* the run was cancelled with an OK hold */
   uint8_t return_screen; /* page to go back to when the page is dismissed */
 } test_loop_t;
 
@@ -150,8 +150,8 @@ typedef struct {
   test_trigger_t trig; /* generator -> probe trigger test (DOWN) */
   /* millis() until which an OK HOLD is ignored.  Dismissing the loop-test
    * page arms this: the OK press that closed the page is still down, and the
-   * buttons task would post its HOLD two seconds later - on the test page
-   * that HOLD means "run the probe calibration". */
+   * console's hold policy would fire its KEY_HOLD_MS gesture two seconds
+   * later - on the test page that gesture means "run the probe calibration". */
   uint32_t ignore_ok_hold_until;
 } test_state_t;
 
@@ -172,39 +172,31 @@ typedef struct {
   test_state_t test;
 } ui_state_t;
 
-/* Button events produced by the `buttons` task and consumed by the console
- * task (the only console writer).  The queue is the single input path: the
- * console never scans the pins or measures a hold itself.  PWR is not here:
+/* Button events are produced by the input service (src/input/) and consumed by
+ * the console task (the only console writer).  The queue is the single input
+ * path: the console never scans the pins.  Input events are edges only -
+ * PRESS / RELEASE / CHORD - each one carrying the timestamp of the press it
+ * belongs to, so press length is data, not an event kind.  The gesture policy
+ * (hold to start a test, long press to reset, ...) is therefore implemented by
+ * the console on top of `input_press_ms()`; see input.h.  PWR is not an event:
  * PD2 is an EXINT2 falling edge that shuts the board down directly (see
- * power_key_init()/EXINT2_Handler()), so no event can be delayed. */
-typedef enum {
-  KEY_EVENT_PRESS = 0,     /* debounced press edge */
-  KEY_EVENT_RELEASE = 1,   /* debounced release edge */
-  KEY_EVENT_HOLD = 2,      /* held for KEY_HOLD_MS (posted once) */
-  KEY_EVENT_LONG_PRESS = 3,/* held for KEY_LONG_MS (posted once) */
-  KEY_EVENT_CHORD = 4,     /* MODE+OK went down together (posted once) */
-} key_event_kind_t;
+ * power_key_init()/EXINT2_Handler()), so nothing can delay it. */
 
-typedef struct {
-  key_event_kind_t kind;
-  int key;       /* key code for PRESS/RELEASE/HOLD/LONG_PRESS */
-  uint32_t t_ms; /* millis() when the buttons task produced the event */
-} key_event_t;
-
-/* Buttons task cadence and hold thresholds.  HOLD is the deliberate hold the
- * test page uses to start a test; LONG_PRESS is the 3 s reset escape. */
-#define KEY_SCAN_MS  10u
+/* Hold thresholds used by the console task's gesture policy.  They are *not*
+ * posted by the input service: a hold is "this press has been down for N ms"
+ * and is evaluated by the consumer on its 1 ms tick, so it still fires while
+ * the key is held.  KEY_HOLD_MS starts a test on the test page, KEY_LONG_MS is
+ * the 3 s reset escape. */
 #define KEY_HOLD_MS  2000u
 #define KEY_LONG_MS  3000u
 
 /* ------------------------------------------------------------------ */
 /* Task setup                                                         */
 /* ------------------------------------------------------------------ */
-void app_ui_init(void);   /* mutex + key queue, call before task creation */
+void app_ui_init(void);   /* mutex + scope queue, call before task creation */
 
 void app_console_task(void *arg);
 void app_scope_task(void *arg);
-void app_buttons_task(void *arg);
 void app_house_task(void *arg);
 void app_siggen_task(void *arg);
 void app_gui_task(void *arg);
@@ -216,9 +208,6 @@ ui_state_t *app_ui_lock(void);
 void app_ui_unlock(void);
 void app_ui_refresh(void);      /* redraw "now" */
 void app_ui_reinit_lcd(void);   /* lcd_init() + gui_init() + redraw */
-
-int app_key_receive(key_event_t *event);   /* non-blocking, 1 = got one */
-void app_key_flush(void);                  /* drop all queued button events */
 
 int app_scope_capture(uint32_t count, uint32_t rate, uint32_t timeout_ms);
 void app_scope_view(scope_view_t *out);

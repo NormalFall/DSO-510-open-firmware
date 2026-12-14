@@ -25,7 +25,6 @@
 #define GUI_NOTIFY_ALL     (GUI_NOTIFY_REFRESH | GUI_NOTIFY_REINIT)
 
 #define SCOPE_QUEUE_LEN 1
-#define KEY_QUEUE_LEN   16
 
 typedef struct {
   uint32_t count;
@@ -39,7 +38,6 @@ static TaskHandle_t s_gui_task;
 static volatile int s_gui_pending;
 
 static QueueHandle_t s_scope_queue;
-static QueueHandle_t s_key_queue;
 
 static uint8_t s_capture_buf[APP_SCOPE_MAX_SAMPLES];   /* raw DMA target */
 static int16_t s_view_buf[APP_SCOPE_MAX_SAMPLES];      /* calibrated copy */
@@ -56,9 +54,6 @@ void app_ui_init(void)
 {
   s_ui_lock = xSemaphoreCreateMutex();
   configASSERT(s_ui_lock != NULL);
-
-  s_key_queue = xQueueCreate(KEY_QUEUE_LEN, sizeof(key_event_t));
-  configASSERT(s_key_queue != NULL);
 
   s_scope_queue = xQueueCreate(SCOPE_QUEUE_LEN, sizeof(scope_request_t));
   configASSERT(s_scope_queue != NULL);
@@ -97,24 +92,6 @@ void app_ui_reinit_lcd(void)
     (void)xTaskNotify(s_gui_task, GUI_NOTIFY_REINIT, eSetBits);
   } else {
     s_gui_pending = 1;
-  }
-}
-
-int app_key_receive(key_event_t *event)
-{
-  if (s_key_queue == NULL) {
-    return 0;
-  }
-  return xQueueReceive(s_key_queue, event, 0) == pdTRUE ? 1 : 0;
-}
-
-/* Drop stale button events (page switches, `test reset`, `keys flush`).  The
- * queue is the only input path, so this is the way to start from a known
- * state; the buttons task keeps posting new edges immediately afterwards. */
-void app_key_flush(void)
-{
-  if (s_key_queue != NULL) {
-    (void)xQueueReset(s_key_queue);
   }
 }
 
@@ -371,132 +348,6 @@ void app_scope_print_csv(void)
     return;
   }
   dso510_scope_print_csv(view.data, view.count, view.rate, view.mv);
-}
-
-/* ------------------------------------------------------------------ */
-/* Buttons task: the only keys_scan() caller; turns the pins into events */
-/* ------------------------------------------------------------------ */
-/* Per-key debounced state.  keys_scan() supplies the debounced press edge;
- * this task tracks the release, the hold and the long press and turns all of
- * them into queue events.  Raw state stays available through key_is_down()
- * (the `keys` console command and the GUI use it) - this task only reads it. */
-typedef struct {
-  uint8_t down;      /* press edge seen by this task */
-  uint8_t up_count;  /* consecutive release samples (10 ms each) */
-  uint8_t hold_sent;
-  uint8_t long_sent;
-  uint32_t since_ms; /* millis() of the press */
-} button_state_t;
-
-static button_state_t s_buttons[KEY_LEFT + 1];
-static int s_chord_sent;
-static int s_pwr_armed;
-static int s_pwr_up_ticks;
-
-static void button_post(key_event_kind_t kind, int key)
-{
-  key_event_t ev = {kind, key, millis()};
-  (void)xQueueSend(s_key_queue, &ev, 0);
-}
-
-void app_buttons_task(void *arg)
-{
-  (void)arg;
-  TickType_t last_wake = xTaskGetTickCount();
-
-  for (;;) {
-    vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(KEY_SCAN_MS));
-
-    /* Debounced press edges come from keys_scan(); it reports one key per
-     * call, so drain it (two keys can go down in the same tick). */
-    int code;
-    while ((code = keys_scan()) != 0) {
-      if (code < KEY_PWR || code > KEY_LEFT || s_buttons[code].down) {
-        continue;
-      }
-
-      button_state_t *b = &s_buttons[code];
-      b->down = 1;
-      b->up_count = 0;
-      b->hold_sent = 0;
-      b->long_sent = 0;
-      b->since_ms = millis();
-
-      /* PWR (K1) is not an event: its pin is an EXINT2 falling edge that
-       * shuts the board down in the interrupt handler.  Only track its
-       * state here, so the arm logic below knows when it was released. */
-      if (code != KEY_PWR) {
-        button_post(KEY_EVENT_PRESS, code);
-
-        ui_state_t *ui = app_ui_lock();
-        ui->last_key = code;
-        app_ui_unlock();
-        app_ui_refresh();
-      }
-    }
-
-    /* Chord: MODE+OK toggles the pages and must never start a hold or reset.
-     * The edge is posted once per chord, when the second key goes down.  Use
-     * the debounced per-key state (not a raw read) so contact bounce cannot
-     * toggle the page more than once. */
-    int chord = s_buttons[KEY_MODE].down && s_buttons[KEY_OK].down;
-    if (chord && !s_chord_sent) {
-      s_chord_sent = 1;
-      button_post(KEY_EVENT_CHORD, KEY_OK);
-    } else if (!chord) {
-      s_chord_sent = 0;
-    }
-
-    /* Release, hold and long press from the raw pin state.  Two low samples
-     * (20 ms) are needed to call a release, so contact bounce cannot post a
-     * release early and swallow the following hold.  PWR has no long press:
-     * it powers the board off on the press event instead. */
-    for (code = KEY_PWR; code <= KEY_LEFT; code++) {
-      button_state_t *b = &s_buttons[code];
-      if (!b->down) {
-        continue;
-      }
-
-      if (!key_is_down(code)) {
-        if (++b->up_count < 2u) {
-          continue;
-        }
-        b->down = 0;
-        button_post(KEY_EVENT_RELEASE, code);
-        continue;
-      }
-      b->up_count = 0;
-
-      uint32_t held = millis() - b->since_ms;
-      if (!chord && code != KEY_PWR) {
-        if (!b->hold_sent && held >= KEY_HOLD_MS) {
-          b->hold_sent = 1;
-          button_post(KEY_EVENT_HOLD, code);
-        }
-        if (!b->long_sent && held >= KEY_LONG_MS) {
-          b->long_sent = 1;
-          button_post(KEY_EVENT_LONG_PRESS, code);
-        }
-      }
-    }
-
-    /* PWR is an EXINT, not an event.  Arm it only once the pin has been seen
-     * released for two scans (20 ms), so the press and the release bounce
-     * while powering the board on cannot shut it down again immediately. */
-    if (!s_pwr_armed) {
-      if (!key_is_down(KEY_PWR) && !s_buttons[KEY_PWR].down) {
-        if (++s_pwr_up_ticks >= 2) {
-          if (power_key_arm()) {
-            s_pwr_armed = 1;
-          } else {
-            s_pwr_up_ticks = 0; /* mux not ready / pin changed: retry */
-          }
-        }
-      } else {
-        s_pwr_up_ticks = 0;
-      }
-    }
-  }
 }
 
 /* ------------------------------------------------------------------ */

@@ -7,25 +7,25 @@
  * generator loop test (hold RUN: the generator output is wired back into the
  * probe input and every waveform is captured and checked).  A short tap only
  * counts for button coverage - the two tests capture for several seconds, so
- * they need a deliberate hold.  The buttons task (src/page/app_debug.c) owns
- * the debouncing and timing and posts one HOLD event per press; app_test_hold()
- * runs the test from that event.
+ * they need a deliberate hold.  The input service (src/input/) only reports
+ * press/release edges and the press timestamp; the console task turns a held
+ * RUN/OK/DOWN into app_test_hold(), and a tap into app_test_key().
  *
  * The loop test has a page of its own (APP_SCREEN_TEST_RUN): it goes there
  * when the run starts, shows one row per waveform plus "X/Y passed" while the
  * console task is inside the run, and OK returns to the page the test was
- * started from.  Holding OK for KEY_HOLD_MS cancels a run that is still going
- * - the run drains the button queue between cases itself (the console task is
+ * started from.  An OK hold for KEY_HOLD_MS cancels a run that is still going
+ * - the run drains the input queue between cases itself (the console task is
  * blocked inside test_loop_run() and cannot), which is the one deliberate
  * exception to "the console task is the only queue consumer".
  *
  * Design rules (see AGENTS.md):
  *   - the test state lives in ui_state_t and is only touched under the ui
  *     mutex, so the GUI task can draw a snapshot while keys are handled;
- *   - all key input arrives as events from the `buttons` task through the
+ *   - all key input arrives as events from the input service through the
  *     console task: app_test_key() for coverage (PRESS) and app_test_hold()
- *     for the tests (HOLD).  Nothing here scans a pin, measures a hold or
- *     drains a queue;
+ *     for the tests (a press that the console has seen held for
+ *     KEY_HOLD_MS).  Nothing here scans a pin or drains a queue;
  *   - captures run in the console task (the same caller as `scope`), so the
  *     scope task remains the only owner of TMR4/DMA1;
  *   - `test key <n>` cannot hold a pin, so it enters through
@@ -42,6 +42,7 @@
 #include "gui.h"
 #include "cal.h"
 #include "siggen.h"
+#include "input.h"
 #include "dso510_rtos.h"
 
 #include <stdio.h>
@@ -184,7 +185,7 @@ void app_test_set_ref(uint32_t mv)
 /* ------------------------------------------------------------------ */
 void app_test_enter(void)
 {
-  app_key_flush();
+  input_flush();
   ui_state_t *ui = app_ui_lock();
   if (ui->test.ref_mv == 0u) {
     /* The CAL output is a 1 kHz square swinging over roughly the 3V3 rail;
@@ -200,7 +201,7 @@ void app_test_enter(void)
 
 void app_test_exit(void)
 {
-  app_key_flush();
+  input_flush();
   ui_state_t *ui = app_ui_lock();
   ui->screen = APP_SCREEN_STATUS;
   ui->test.loop.running = 0;
@@ -213,10 +214,10 @@ void app_test_exit(void)
 
 /* Leave the loop-test progress page and return to the page the test was
  * started from (the test page in practice).  Called from the console task when
- * OK is pressed there, or when a HOLD arrives after the run already finished. */
+ * OK is pressed there, or when a hold arrives after the run already finished. */
 static void test_progress_dismiss(void)
 {
-  app_key_flush();
+  input_flush();
 
   ui_state_t *ui = app_ui_lock();
   uint8_t back = ui->test.loop.return_screen;
@@ -226,9 +227,9 @@ static void test_progress_dismiss(void)
   ui->screen = back;
   ui->test.loop.running = 0;
   ui->test.loop.return_screen = APP_SCREEN_TEST;
-  /* The OK press that closed this page is still down: the buttons task posts
-   * its HOLD two seconds later, and on the test page a HOLD means "run the
-   * probe calibration".  Swallow that one. */
+  /* The OK press that closed this page is still down: two seconds later the
+   * console's hold policy fires its KEY_HOLD_MS gesture, and on the test page
+   * that gesture means "run the probe calibration".  Swallow that one. */
   ui->test.ignore_ok_hold_until = millis() + KEY_HOLD_MS + 500u;
   app_ui_unlock();
 
@@ -239,7 +240,7 @@ static void test_progress_dismiss(void)
 
 void app_test_reset(void)
 {
-  app_key_flush();
+  input_flush();
   ui_state_t *ui = app_ui_lock();
   ui->test.pressed_mask = 0u;
   ui->test.press_count = 0u;
@@ -762,46 +763,47 @@ static const char *loop_check_name(int id)
 
 /* When does OK cancel a run?
  *
- * A press is enough.  The buttons task posts its KEY_EVENT_HOLD (KEY_HOLD_MS,
- * 2 s) and the run honours that too, but a healthy run is over in about a
- * second (eight cases of LOOP_SETTLE_MS plus one capture each), so a 2 s hold
- * could only ever arrive after the last case.  Pressing OK while the page is
- * up therefore cancels - that is what the footer offers - and a cancel returns
- * to the page the test was started from.  No pin is read for this: the press
- * arrives as a normal event from the `buttons` task. */
+ * A press is enough.  The input service reports the press edge and by the time
+ * the run has started the key is already down again, so the press *is* the
+ * gesture the footer offers; a cancel returns to the page the test was started
+ * from.  A healthy run is over in about a second (eight cases of
+ * LOOP_SETTLE_MS plus one capture each), i.e. shorter than KEY_HOLD_MS, so a
+ * hold could only ever land after the last case - but a slow run is honoured
+ * too (see test_loop_cancel_requested()).  No pin is read for this: both
+ * signals come from the input service. */
 
-/* Drain the button queue while the run owns the console task.
+/* Drain the input queue while the run owns the console task.
  *
  * The console is inside test_loop_run() for the whole run, so nobody else can
  * look at the queue: without this the 16 slots would fill with whatever the
  * user presses during the test and the cancel could never be seen.  This is
  * the one deliberate exception to "the console task is the only consumer".
  * PRESS events still go through app_test_key() so the button-coverage test
- * keeps counting; everything else is dropped on purpose (switching pages or
- * resetting in the middle of a capture would pull TMR4/DMA1 out from under the
- * scope task).  Returns 1 when OK asks to cancel the run. */
+ * keeps counting; everything else (releases, the chord) is dropped on purpose
+ * (switching pages or resetting in the middle of a capture would pull
+ * TMR4/DMA1 out from under the scope task).  Returns 1 when OK asks to cancel
+ * the run. */
 static int test_loop_cancel_requested(void)
 {
-  key_event_t ev;
+  input_event_t ev;
   int cancel = 0;
 
-  while (app_key_receive(&ev)) {
-    switch (ev.kind) {
-    case KEY_EVENT_PRESS:
+  while (input_receive(&ev)) {
+    if (ev.kind == INPUT_EVENT_PRESS) {
       (void)app_test_key(ev.key);
       if (ev.key == KEY_OK) {
         cancel = 1;
       }
-      break;
-    case KEY_EVENT_HOLD:
-      if (ev.key == KEY_OK) {
-        cancel = 1; /* the 2 s gesture, for a run that is slow enough */
-      }
-      break;
-    default:
-      break;
     }
   }
+
+  /* The console's hold policy does not run while the run owns the console, so
+   * a held OK is evaluated here: the same KEY_HOLD_MS threshold, for a run
+   * that is slower than the gesture. */
+  if (!cancel && input_held_ms(KEY_OK) >= KEY_HOLD_MS) {
+    cancel = 1;
+  }
+
   return cancel;
 }
 
@@ -825,7 +827,7 @@ static void test_loop_run(void)
 
   /* Stale edges (the RUN hold that started the run, earlier taps) must not
    * count as a cancel. */
-  app_key_flush();
+  input_flush();
   app_ui_refresh();
 
   uart_puts("test: loop test, generator output wired into the probe input\r\n");
@@ -1264,9 +1266,9 @@ static void test_key_execute(int action)
 }
 
 /* PRESS event: button coverage, plus the "OK = leave" gesture of the loop-test
- * progress page.  The tests themselves are driven by the HOLD event the
- * buttons task posts after KEY_HOLD_MS, so a tap never starts a capture sweep
- * and the console is not blocked while the key is down. */
+ * progress page.  The tests themselves run from app_test_hold(), which the
+ * console calls once a press reaches KEY_HOLD_MS, so a tap never starts a
+ * capture sweep and the console is not blocked while the key is down. */
 int app_test_key(int key)
 {
   if (!app_test_active()) {
@@ -1294,15 +1296,15 @@ int app_test_key(int key)
   return 1;
 }
 
-/* HOLD event: the button task saw RUN or OK stay down for KEY_HOLD_MS without
- * being part of a MODE+OK chord.  Run the test that button guards.  Called
- * from the console task (it is the only capture caller), so the test's own
- * console output stays ordered.
+/* Hold: the console saw RUN, OK or DOWN stay down for KEY_HOLD_MS without the
+ * press being part of a MODE+OK chord.  Run the test that button guards.
+ * Called from the console task (it is the only capture caller), so the test's
+ * own console output stays ordered.
  *
  * On the loop-test progress page this only ever runs when the console is
  * *not* inside the run (a run owns the console for its whole duration, so a
  * mid-run cancel has to come from test_loop_cancel_requested() inside
- * test_loop_run()).  Here a HOLD therefore arrives after the run and simply
+ * test_loop_run()).  Here a hold therefore arrives after the run and simply
  * closes the page, exactly like a tap on OK, so a long press there can never
  * fall through to the probe calibration on the test page. */
 int app_test_hold(int key)

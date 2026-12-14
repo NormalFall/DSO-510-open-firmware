@@ -19,8 +19,10 @@ DSO_SRCS := src/dso510/dso510.c src/dso510/scope.c src/dso510/gui.c \
             src/dso510/battery.c src/dso510/buzzer.c src/dso510/siggen.c
 # Pages / shared UI state live in src/page/ (task bodies + page modules).
 PAGE_SRCS := src/page/app_debug.c src/page/app_test.c
+# Key input service (scan/debounce -> press/release events).
+INPUT_SRCS := src/input/input.c
 SRCS    := src/reset.S src/startup.c src/rtos_time.c src/usb_serial.c \
-           src/main.c $(PAGE_SRCS) $(DSO_SRCS)
+           src/main.c $(INPUT_SRCS) $(PAGE_SRCS) $(DSO_SRCS)
 USB_SRCS := third_party/at32usb/at32f403a_407_usb.c \
             third_party/at32usb/usbd_core.c \
             third_party/at32usb/usbd_int.c \
@@ -44,6 +46,7 @@ CFLAGS  := -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 \
            -O2 -g -Wall -Wextra -std=gnu11 \
            -ffunction-sections -fdata-sections -fno-common \
            -I third_party/at32usb -I include -I src -I src/dso510 -I src/page \
+           -I src/input \
            -DAT32F403AVGT7 \
            -I $(RTOS_DIR)/include -I $(RTOS_DIR)/portable/ARM_CM4F \
            -MMD -MP
