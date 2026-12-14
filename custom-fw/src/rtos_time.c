@@ -49,6 +49,24 @@ void systick_init(void)
   SYST_RVR = (SYSTEM_CLOCK_HZ / 1000u) - 1u;
   SYST_CVR = 0;
   SYST_CSR = 7u; /* processor clock, interrupt, enable */
+
+  /* Reset the two pieces of interrupt state that a *warm* start inherits.
+   * The in-app updater jumps straight into reset.S, so nothing here is
+   * cleared by a chip reset:
+   *
+   *   - SysTick's NVIC priority is still 0xFF from the previous image's
+   *     xPortStartScheduler().  FreeRTOS only zeroes uxCriticalNesting in
+   *     xPortStartScheduler() as well, so the *first* critical section used
+   *     before the scheduler starts (xSemaphoreCreateMutex() in
+   *     battery_init()) raises BASEPRI and never lowers it again.  With
+   *     SysTick at 0xFF that masks the millisecond tick for the rest of the
+   *     bring-up and every delay_ms() then spins forever on a frozen millis().
+   *     Priority 0 cannot be masked by BASEPRI, so the tick keeps running
+   *     like it does on a cold boot.
+   *   - BASEPRI may be left raised by whatever code we were jumped from. */
+  *(volatile uint32_t *)0xE000ED20u &= 0x00FFFFFFu; /* SHPR3: SysTick prio 0 */
+  __asm volatile("msr basepri, %0" : : "r"(0) : "memory");
+
   g_systick_ready = 1;
   __asm volatile("cpsie i");
 }
