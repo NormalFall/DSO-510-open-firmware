@@ -27,14 +27,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 USB_VID = "2e3c"
 USB_PID = "5740"
 
-# Mirrors battery_percent() in src/dso510/dso510.c (stock capacity table).
+# Mirrors battery_percent() in src/dso510/battery.c (stock capacity table).
 PERCENT_TABLE = [
     (4060, 100), (3980, 90), (3920, 80), (3870, 70), (3820, 60),
     (3790, 50), (3770, 40), (3740, 30), (3680, 15),
 ]
 
+# While the charger is attached the pack reads above its rest voltage, so the
+# firmware computes capacity from the rest estimate (pack - offset).  The
+# offset is whatever BATTERY_CHARGER_OFFSET_MV says; read it from `battery`
+# instead of duplicating it here.
+OFFSET_RE = re.compile(r"charger offset (\d+) mV")
+
 BATTERY_RE = re.compile(
     r"battery\s*:\s*raw=(\d+)\s+adc=(\d+) mV\s+pack=(\d+) mV")
+REST_RE = re.compile(r"rest\s*:\s*(\d+) mV")
 RANGE_RE = re.compile(
     r"range\s*:\s*raw (\d+)\.\.(\d+) -> pack (\d+)\.\.(\d+) mV")
 CAPACITY_RE = re.compile(
@@ -58,6 +65,11 @@ def percent_from_mv(mv):
         if mv > threshold:
             return pct
     return 5
+
+
+def rest_mv(pack, charging, offset):
+    """Pack voltage with the charger's lift removed (see dso510.h)."""
+    return max(0, pack - (offset if charging else 0))
 
 
 def pack_mv(raw, fullscale):
@@ -191,7 +203,9 @@ def run_checks(con, args, banner):
     # --- repeated battery samples over ~2.5 s ----------------------------
     samples = []
     for i in range(max(1, args.samples)):
-        out, ok = con.cmd("battery")
+        # `expect` makes the reader retry if a spontaneous key event (the
+        # console prints one per press) ends the response early.
+        out, ok = con.cmd("battery", expect=r"charger offset")
         faults = [f for f in FAULTS if f in out]
         check(f"sample {i + 1}: no console fault", not faults, ",".join(faults))
         if not ok or "no sample yet" in out:
@@ -199,16 +213,19 @@ def run_checks(con, args, banner):
                   "no sample yet")
             continue
         m = BATTERY_RE.search(out)
+        rest_re = REST_RE.search(out)
         r = RANGE_RE.search(out)
         c = CAPACITY_RE.search(out)
         ch = CHARGER_RE.search(out)
         sc = SCALE_RE.search(out)
-        if not (m and r and c and ch and sc):
+        off = OFFSET_RE.search(out)
+        if not (m and rest_re and r and c and ch and sc and off):
             check(f"sample {i + 1}: output parses", False, out.strip()[:90])
             continue
         raw = int(m.group(1))
         adc = int(m.group(2))
         pack = int(m.group(3))
+        printed_rest = int(rest_re.group(1))
         rmin = int(r.group(1))
         rmax = int(r.group(2))
         pmin = int(r.group(3))
@@ -216,9 +233,13 @@ def run_checks(con, args, banner):
         pct = int(c.group(1))
         age = int(c.group(2))
         fullscale = int(sc.group(1))
+        offset = int(off.group(1))
+        charging = ch.group(1) == "yes"
+        rest = rest_mv(pack, charging, offset)
         samples.append(dict(raw=raw, adc=adc, pack=pack, pct=pct, age=age,
                             fullscale=fullscale, charger=ch.group(1),
-                            raw_min=rmin, raw_max=rmax))
+                            offset=offset, rest=rest, raw_min=rmin,
+                            raw_max=rmax))
 
         check(f"sample {i + 1}: raw in 12-bit range", 0 <= raw <= 4095, str(raw))
         check(f"sample {i + 1}: adc mV matches raw", adc == adc_mv(raw),
@@ -226,8 +247,14 @@ def run_checks(con, args, banner):
         check(f"sample {i + 1}: pack mV matches raw & scale",
               pack == pack_mv(raw, fullscale),
               f"{pack} vs {pack_mv(raw, fullscale)}")
-        check(f"sample {i + 1}: capacity matches stock table",
-              pct == percent_from_mv(pack), f"{pct}% at {pack} mV")
+        check(f"sample {i + 1}: charger offset is plausible",
+              0 <= offset <= 500, f"{offset} mV")
+        check(f"sample {i + 1}: rest estimate matches charger state",
+              printed_rest == rest,
+              f"{printed_rest} vs {rest} (charger {ch.group(1)}, "
+              f"offset {offset} mV)")
+        check(f"sample {i + 1}: capacity from rest voltage, not pack",
+              pct == percent_from_mv(rest), f"{pct}% at rest {rest} mV")
         check(f"sample {i + 1}: pack looks like a 1S Li-ion",
               2500 <= pack <= 4300, f"{pack} mV")
         check(f"sample {i + 1}: sample is fresh", age <= args.max_age,
@@ -247,8 +274,9 @@ def run_checks(con, args, banner):
               not all(s["raw"] in (0, 4095) for s in samples), f"raw {raws[0]}")
         s = samples[0]
         print(f"\nreading: raw={s['raw']} adc={s['adc']} mV "
-              f"pack={s['pack']} mV cap={s['pct']}% "
-              f"charger={s['charger']} fullscale={s['fullscale']} mV\n")
+              f"pack={s['pack']} mV rest={s['rest']} mV cap={s['pct']}% "
+              f"charger={s['charger']} fullscale={s['fullscale']} mV "
+              f"offset={s['offset']} mV\n")
     # --- info ------------------------------------------------------------
     info, _ = con.cmd("info", expect=r"battery  :")
     check("info has a battery line", "battery  :" in info)

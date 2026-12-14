@@ -23,6 +23,7 @@
 
 #include "dso510.h"
 #include "gui.h"
+#include "battery.h"
 #include "dso510_rtos.h"
 #include "usb_serial.h"
 
@@ -518,6 +519,10 @@ void app_test_draw(const ui_state_t *ui)
   const test_state_t *t = &ui->test;
   uint32_t seen = t->pressed_mask & TEST_KEY_MASK;
 
+  /* Battery snapshot taken under the ui lock (ui -> battery lock order). */
+  battery_view_t batt;
+  battery_snapshot(&batt);
+
   /* ---------------- buttons ---------------- */
   gui_text(8, 28, "Buttons", label, bg, 1);
   gui_printf(56, 28, seen == TEST_KEY_MASK ? good : value, bg, 1, "%lu/%u",
@@ -595,11 +600,11 @@ void app_test_draw(const ui_state_t *ui)
   const int lx2 = 168;
 
   gui_text(8, ly, "Batt", label, bg, 1);
-  if (ui->battery_valid) {
-    gui_printf(56, ly, ui->battery_pct > 20u ? good : bad, bg, 1,
-               "%lu.%02lu V %lu%%", (unsigned long)(ui->battery_mv / 1000u),
-               (unsigned long)((ui->battery_mv % 1000u) / 10u),
-               (unsigned long)ui->battery_pct);
+  if (batt.valid) {
+    gui_printf(56, ly, batt.pct > 20u ? good : bad, bg, 1,
+               "%lu.%02lu V %lu%%", (unsigned long)(batt.mv / 1000u),
+               (unsigned long)((batt.mv % 1000u) / 10u),
+               (unsigned long)batt.pct);
   } else {
     gui_text(56, ly, "--", label, bg, 1);
   }
@@ -613,8 +618,9 @@ void app_test_draw(const ui_state_t *ui)
              (unsigned long)ui->flash_id);
 
   gui_text(lx2, ly, "Chg", label, bg, 1);
-  gui_printf(lx2 + 48, ly, ui->charger ? accent : value, bg, 1, "%s",
-             ui->charger ? "yes" : "no");
+  const int charging = battery_charging();
+  gui_printf(lx2 + 48, ly, charging ? accent : value, bg, 1, "%s",
+             charging ? "yes" : "no");
 
   gui_text(lx2, ly + 14, "USB", label, bg, 1);
   gui_printf(lx2 + 48, ly + 14,

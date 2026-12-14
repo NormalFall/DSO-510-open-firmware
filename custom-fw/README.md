@@ -188,6 +188,8 @@ Board/library layer (`src/dso510/`, headers next to their sources):
   text, bars, plots
 - `src/dso510/cal.c` — probe calibration state (board level), applied by
   the capture pipeline
+- `src/dso510/battery.c` — battery service: ADC1 channel 13 sampling, pack
+  voltage, capacity estimate and the PA8 charger detect
 - `src/dso510/update.c` — W25Q staging + CRC32 + RAM programmer
 
 Pages and shared UI state (`src/page/`, headers next to their sources):
@@ -249,9 +251,9 @@ Key API groups:
 | scope | `dso510_scope_init`, `dso510_scope_capture`, `dso510_scope_find_trigger`, `dso510_scope_print_csv` |
 | calibration | `dso510_cal_init`, `dso510_cal_get`, `dso510_cal_set`, `dso510_cal_clear`, `dso510_cal_valid`, `dso510_cal_apply` |
 | front end | `frontend_init`, `frontend_set_range`, `frontend_range`, `frontend_saved_range` |
-| battery | `battery_init`, `battery_read`, `battery_mv`, `battery_adc_mv`, `battery_percent`, `battery_selftest` |
+| battery | `battery_init`, `battery_poll`, `battery_snapshot`, `battery_voltage_mv`, `battery_percent_estimate`, `battery_charging`, `battery_read`, `battery_mv`, `battery_adc_mv`, `battery_percent`, `battery_percent_charging`, `battery_selftest` |
 | GUI | `gui_init`, `gui_clear`, `gui_text`, `gui_printf`, `gui_fill_rect`, `gui_frame`, `gui_bar`, `gui_plot`, `gui_flush` |
-| power | `power_off`, `system_reset`, `charger_present` |
+| power | `power_off`, `system_reset` |
 
 ## USB CDC console
 
@@ -383,7 +385,7 @@ The demo image is the test harness for the library:
   state.
 - `info` reports the current key, charger, battery and DMA state.
 - `battery` prints the raw ADC count, ADC-pin voltage, pack voltage, the pack
-  range since boot, capacity estimate and charger state.
+  range since boot, the rest-voltage estimate and capacity, and charger state.
 - `lcd` re-initialises the panel and redraws the status page.
 - `keys` prints the raw state of all nine buttons (`PWR`, `RUN`, `UP`, `DOWN`,
   `MODE`, `AUTO`, `RIGHT`, `OK`, `LEFT`).
@@ -548,6 +550,26 @@ the stock monitor (4.06 V -> 100 %, 3.98 -> 90, 3.92 -> 80, 3.87 -> 70,
 `battery_selftest()` checks both sides of every threshold plus the scaling end
 points, and `selftest` runs it.
 
+The whole service lives in `src/dso510/battery.c` (`battery.h`): the ADC and
+the PA8 charger detect are only touched from there.  The ADC owner task (the
+RTOS `house` task) calls `battery_poll(millis())`, which keeps the 1 s cadence
+and publishes a snapshot; everything else reads it with `battery_snapshot()`,
+`battery_voltage_mv()`, `battery_percent_estimate()` and
+`battery_charging()` (`battery_charging()` is a live read of PA8, the snapshot
+keeps the state that was in effect when the sample was taken).
+
+The table only describes a pack **at rest**.  With the charger attached the
+pack terminal voltage jumps about 0.1 V (measured on this unit) before any
+charge has gone in, and the table steps are 30-60 mV, so a capacity derived
+from the live voltage leapt by tens of points the moment USB was plugged in.
+`battery_percent_charging()` while the sampled `charging` flag is set: it
+applies the same table to `pack_mV - BATTERY_CHARGER_OFFSET_MV` (100 mV,
+`src/dso510/battery.h`), i.e. to the estimated rest voltage.  Plugging and
+unplugging no longer moves the percentage; the reported pack voltage stays the
+real measurement and `battery` prints the rest estimate on its own line so the
+two can be compared.  Refine the offset by reading `battery` with the cable in
+and out: `offset = pack(charging) - pack(at rest)`.
+
 The stock monitor scales the count as `raw * 3.3 / 4095 * 2` - the compiler
 emits `__aeabi_dadd(x, x)` after the multiply - i.e. it assumes a 2:1 divider
 and a 3.3 V reference (6.6 V full scale).  That reads about 8 % high on this
@@ -555,7 +577,7 @@ board: a fully charged pack reads raw ~2770, which the stock scale would call
 4.47 V.  The constant is therefore measured, not assumed:
 
 ```c
-/* src/dso510/dso510.h */
+/* src/dso510/battery.h */
 #define BATTERY_FULLSCALE_MV 6200u   /* pack mV at raw == 4095 */
 ```
 
@@ -570,8 +592,9 @@ the reported voltage/capacity; it cannot damage anything.
 battery  : raw=2757 adc=2222 mV pack=4174 mV
 range    : raw 2753..2761 -> pack 4168..4180 mV (since boot)
 capacity : 100% (sampled 991 ms ago)
+rest     : 4174 mV (pack at rest, capacity from pack)
 charger  : no
-scale    : 6200 mV full scale (BATTERY_FULLSCALE_MV)
+scale    : 6200 mV full scale (BATTERY_FULLSCALE_MV), charger offset 100 mV
 ```
 
 `range` is the min/max of every sample since boot, which makes the divider

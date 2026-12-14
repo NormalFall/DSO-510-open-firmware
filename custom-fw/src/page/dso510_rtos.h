@@ -97,18 +97,9 @@ typedef struct {
   uint32_t flash_id;
   uint32_t flash_mid;
   int last_key;
-  int charger;
   int dma_ok;
   uint8_t screen;      /* APP_SCREEN_STATUS or APP_SCREEN_TEST */
   uint32_t frames;     /* GUI redraws since boot (test screen counter) */
-  /* Battery, sampled once per second by the house task (ADC1 channel 13). */
-  int battery_valid;
-  uint16_t battery_raw;
-  uint16_t battery_raw_min;
-  uint16_t battery_raw_max;
-  uint32_t battery_mv;
-  uint32_t battery_pct;
-  uint32_t battery_ms;
   scope_view_t scope;
   /* Snapshot of the board-level calibration, refreshed by the gui task at the
    * start of every redraw.  Display only: the authoritative state lives in
@@ -116,17 +107,6 @@ typedef struct {
   dso510_cal_t cal;
   test_state_t test;
 } ui_state_t;
-
-/* Snapshot of the last battery sample, as shown by the GUI and `battery`. */
-typedef struct {
-  int valid;
-  uint16_t raw;
-  uint16_t raw_min;   /* range since boot (all samples this session) */
-  uint16_t raw_max;
-  uint32_t mv;
-  uint32_t pct;
-  uint32_t age_ms;
-} battery_view_t;
 
 /* Key / housekeeping events posted to the console task. */
 typedef enum {
@@ -163,7 +143,6 @@ int app_key_receive(key_event_t *event);   /* non-blocking, 1 = got one */
 int app_scope_capture(uint32_t count, uint32_t rate, uint32_t timeout_ms);
 void app_scope_view(scope_view_t *out);
 void app_scope_print_csv(void);
-void app_battery_view(battery_view_t *out);
 
 /* Interactive test screen (`test` console command). */
 void app_test_enter(void);              /* show the test page */

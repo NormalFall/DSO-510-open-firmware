@@ -67,8 +67,6 @@ void dac_stop(void);
 int dac_dma_running(void);
 void dac_software_step(void);
 
-int charger_present(void);
-
 /* ------------------------------------------------------------------ */
 /* Analog front end (input range / attenuator switch)                 */
 /* ------------------------------------------------------------------ */
@@ -80,32 +78,7 @@ void frontend_set_range(int range);   /* 0..9, out of range clamps to 0 */
 int frontend_range(void);             /* range currently selected */
 int frontend_saved_range(void);       /* range stored in the settings page */
 
-/* ------------------------------------------------------------------ */
-/* Battery (ADC1 channel 13 on PC3, through the on-board divider)     */
-/* ------------------------------------------------------------------ */
-/* Pack voltage that produces a full-scale (4095) ADC reading.  The stock
- * app scales readings as if this were 3.3 V * 2 = 6600 mV, which reads ~8 %
- * high on this board (a full pack measured raw 2770 -> "4.47 V").
- *
- * Measured on hardware: with PA8 reporting "not charging" (pack at rest) the
- * divider sits at raw ~2770, and a full 1S Li-ion is 4.20 V, so
- *   4095 * 4200 / 2770 = 6210 mV.
- * Refine it against a multimeter if needed:
- *   battery                          -> raw count + ADC-pin mV
- *   BATTERY_FULLSCALE_MV = pack_mV * 4095 / raw
- */
-#ifndef BATTERY_FULLSCALE_MV
-#define BATTERY_FULLSCALE_MV 6200u
-#endif
-
-#define BATTERY_ADC_CHANNEL 13
-
-int battery_init(void);                    /* 0 = ADC calibrated + primed */
-int battery_read(uint16_t *raw);          /* one conversion, 0 = ok */
-uint32_t battery_adc_mv(uint16_t raw);    /* ADC pin voltage, 3.3 V ref */
-uint32_t battery_mv(uint16_t raw);        /* pack voltage, divider applied */
-uint32_t battery_percent(uint32_t mv);    /* stock voltage table */
-int battery_selftest(void);               /* table/scaling self-check, 0 = ok */
+/* Battery + charger live in battery.h (ADC1 channel 13 on PC3, PA8 detect). */
 
 uint32_t iap_flag_read(void);
 int flash_internal_erase_page(uint32_t address);

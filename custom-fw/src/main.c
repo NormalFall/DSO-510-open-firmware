@@ -22,6 +22,7 @@
 
 #include "regs.h"
 #include "dso510.h"
+#include "battery.h"
 #include "dso510_rtos.h"
 #include "usb_serial.h"
 #include "update.h"
@@ -245,7 +246,7 @@ static void cmd_scope(const char *args)
 static void cmd_battery(void)
 {
   battery_view_t b;
-  app_battery_view(&b);
+  battery_snapshot(&b);
 
   if (!b.valid) {
     uart_puts("battery: no sample yet (house task polls once per second)\r\n");
@@ -260,9 +261,14 @@ static void cmd_battery(void)
               (unsigned long)battery_mv(b.raw_max));
   uart_printf("capacity : %lu%% (sampled %lu ms ago)\r\n",
               (unsigned long)b.pct, (unsigned long)b.age_ms);
-  uart_printf("charger  : %s\r\n", charger_present() ? "yes" : "no");
-  uart_printf("scale    : %lu mV full scale (BATTERY_FULLSCALE_MV)\r\n",
-              (unsigned long)BATTERY_FULLSCALE_MV);
+  uart_printf("rest     : %lu mV (%s)\r\n", (unsigned long)b.rest_mv,
+              b.charging ? "charger attached, capacity from rest estimate"
+                         : "pack at rest, capacity from pack");
+  uart_printf("charger  : %s\r\n", battery_charging() ? "yes" : "no");
+  uart_printf("scale    : %lu mV full scale (BATTERY_FULLSCALE_MV), "
+              "charger offset %lu mV (BATTERY_CHARGER_OFFSET_MV)\r\n",
+              (unsigned long)BATTERY_FULLSCALE_MV,
+              (unsigned long)BATTERY_CHARGER_OFFSET_MV);
 }
 
 /* Stream the 320x240 RGB565 framebuffer so a host can save it as a PNG.  The
@@ -421,13 +427,14 @@ static void handle_command(const char *cmd)
     uart_printf("uptime   : %lu ms\r\n", (unsigned long)uptime);
     uart_printf("tick     : %lu\r\n", (unsigned long)xTaskGetTickCount());
     uart_printf("last key : %s\r\n", key_name(last_key));
-    uart_printf("charger  : %d\r\n", charger_present());
+    uart_printf("charger  : %d\r\n", battery_charging());
     {
       battery_view_t b;
-      app_battery_view(&b);
+      battery_snapshot(&b);
       if (b.valid) {
         uart_printf("battery  : %lu mV (%lu%%), raw %u, adc %lu mV\r\n",
-                    (unsigned long)b.mv, (unsigned long)b.pct, b.raw,
+                    (unsigned long)battery_voltage_mv(),
+                    (unsigned long)battery_percent_estimate(), b.raw,
                     (unsigned long)battery_adc_mv(b.raw));
       } else {
         uart_puts("battery  : no sample yet\r\n");
@@ -489,10 +496,10 @@ static void handle_command(const char *cmd)
     uart_printf("  spi flash   : %s (0x%06lX)\r\n",
                 (jedec != 0 && jedec != 0xFFFFFF) ? "PASS" : "FAIL",
                 (unsigned long)jedec);
-    uart_printf("  charger     : %d\r\n", charger_present());
+    uart_printf("  charger     : %d\r\n", battery_charging());
     {
       battery_view_t b;
-      app_battery_view(&b);
+      battery_snapshot(&b);
       if (b.valid) {
         uart_printf("  battery     : %lu mV (%lu%%), raw %u\r\n",
                     (unsigned long)b.mv, (unsigned long)b.pct, b.raw);
@@ -727,11 +734,14 @@ int main(void)
     if (batt_rc != 0) {
       uart_printf("battery: ADC init failed (rc=%d)\r\n", batt_rc);
     } else if (battery_read(&raw) == 0) {
+      uint32_t mv = battery_mv(raw);
+      int charging = battery_charging();
       uart_printf("battery: %lu mV (%lu%%), raw %u, adc %lu mV, charger %s\r\n",
-                  (unsigned long)battery_mv(raw),
-                  (unsigned long)battery_percent(battery_mv(raw)), raw,
-                  (unsigned long)battery_adc_mv(raw),
-                  charger_present() ? "yes" : "no");
+                  (unsigned long)mv,
+                  (unsigned long)(charging ? battery_percent_charging(mv)
+                                           : battery_percent(mv)),
+                  raw, (unsigned long)battery_adc_mv(raw),
+                  charging ? "yes" : "no");
     } else {
       uart_puts("battery: ADC conversion timed out\r\n");
     }

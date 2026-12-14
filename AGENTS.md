@@ -109,9 +109,14 @@ Behavioural statements only - no sizes, no hashes:
   output from interleaving.
 - The `scope` task owns TMR4 and DMA1 channel 7.  Do not call
   `dso510_scope_capture()` from another task; use `app_scope_capture()`.
-- The `house` task owns ADC1 (battery divider on PC3) and samples it once per
-  second into `ui_state_t`.  Do not call `battery_read()` from another task or
-  from an interrupt; the console and the GUI read the snapshot.
+- The `house` task owns ADC1 (battery divider on PC3) and calls
+  `battery_poll(millis())`; the battery service (`src/dso510/battery.c`) keeps
+  the 1 s cadence and publishes a snapshot.  Do not call `battery_read()` from
+  another task or from an interrupt, and do not drive ADC1/PA8 from outside
+  that module - the console and the GUI read `battery_snapshot()`,
+  `battery_voltage_mv()`, `battery_percent_estimate()` and
+  `battery_charging()` instead.  Lock order is ui -> battery: the battery
+  module never takes the ui lock, so the GUI may snapshot while drawing.
 - **ADC1 state survives an in-app update** (the jump does not reset
   peripherals), so `battery_init()` must clear `CTRL1`/`CTRL2`/`STS` and let
   the converter settle before reconfiguring and calibrating.  Without that,
@@ -295,17 +300,23 @@ hard that the power button does not respond; then disconnect battery/USB).
   is `raw * 3.3 / 4095 * 2` (it doubles via `__aeabi_dadd(x, x)`), i.e. a 2:1
   divider with a 3.3 V reference = 6.6 V full scale; measured on hardware that
   reads ~8 % high (a full pack is raw ~2770, stock calls it 4.47 V).
-  `BATTERY_FULLSCALE_MV` in `src/dso510/dso510.h` is the measured pack voltage at
+  `BATTERY_FULLSCALE_MV` in `src/dso510/battery.h` is the measured pack voltage at
   raw == 4095 (6200 mV, from a full 1S Li-ion at 4.20 V); refine it against a
   multimeter if needed.  The stock monitor only samples while unplugged and
-  forces 100 % while charging.  Verified on hardware: stable to ±1 count, one
-  fresh sample per second.
+  forces 100 % while charging.  Measured on hardware: connecting the charger
+  lifts the pack terminal voltage by about 0.1 V before any charge is added,
+  which used to move the percentage by tens of points on plug/unplug.  The
+  service therefore uses `battery_percent_charging()` while the sampled
+  `charging` flag is set: same table applied to
+  `pack_mV - BATTERY_CHARGER_OFFSET_MV` (100 mV, measured).  The rest of the
+  reader is verified on hardware: stable to ±1 count, one fresh sample per
+  second.
 - Buzzer: TMR11 CH1 (PB9).  Stock default is silent; `backlight_init()` sets
   `TMR11->C1DT = 0`.
-- Charger/USB detect: PA8, **active low** (`GPIOA.IDT bit 8 == 0`).  Measured
-  on hardware: low while the charger IC is charging, high once the pack is
-  full even with USB still attached - so it is a "charging" status, not raw
-  VBUS presence.
+- Charger/USB detect: PA8, **active low** (`GPIOA.IDT bit 8 == 0`), read by
+  `battery_charging()` in `src/dso510/battery.c`.  Measured on hardware: low
+  while the charger IC is charging, high once the pack is full even with USB
+  still attached - so it is a "charging" status, not raw VBUS presence.
 - Power hold: PD3 (driven low by `power_off()`).
 
 ## Bootloader facts (from `firmware/dumps/bootloader.bin`)
@@ -338,8 +349,10 @@ custom-fw/
     dso510.h                   public board API
     regs.h                     minimal AT32 register map
     dso510.c                   clocks, GPIO, UART, SPI3/W25Q, LCD, keys, DAC,
-                               buzzer, charger, battery ADC, front end,
-                               internal flash, reset
+                               buzzer, power, front end, internal flash, reset
+    battery.h/.c               battery service (board level): ADC1 channel 13
+                               sampling, pack mV, capacity table + charger
+                               offset, PA8 charger detect, 1 s snapshot
     cal.h/.c                   probe calibration state (board level),
                                applied by the capture pipeline
     scope.c                    external ADC capture via TMR4 + DMA1 C7

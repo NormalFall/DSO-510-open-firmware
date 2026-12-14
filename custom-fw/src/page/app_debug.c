@@ -13,6 +13,7 @@
 
 #include "dso510.h"
 #include "gui.h"
+#include "battery.h"
 #include "dso510_rtos.h"
 #include "usb_serial.h"
 
@@ -130,6 +131,12 @@ static void draw_status_page(const ui_state_t *ui)
   const uint16_t good = 0x07E0;
   const uint16_t bad = 0xF800;
 
+  /* Battery snapshot: the gui task holds the ui lock, the battery module only
+   * ever takes its own lock inside (ui -> battery, never the reverse). */
+  battery_view_t batt;
+  battery_snapshot(&batt);
+  const int charging = battery_charging();
+
   const int y = 30;
   const int dy = 20;
 
@@ -141,8 +148,8 @@ static void draw_status_page(const ui_state_t *ui)
   gui_printf(80, y + dy, value, bg, 2, "%06lX", (unsigned long)ui->flash_id);
 
   gui_text(8, y + 2 * dy, "Charger", label, bg, 1);
-  gui_printf(80, y + 2 * dy, ui->charger ? good : bad, bg, 2, "%s",
-             ui->charger ? "yes" : "no");
+  gui_printf(80, y + 2 * dy, charging ? good : bad, bg, 2, "%s",
+             charging ? "yes" : "no");
 
   gui_text(8, y + 3 * dy, "Key", label, bg, 1);
   gui_printf(80, y + 3 * dy, accent, bg, 2, "%s", key_name(ui->last_key));
@@ -168,12 +175,12 @@ static void draw_status_page(const ui_state_t *ui)
              ui->scope.max, ui->scope.mv ? "mV" : "cnt");
 
   gui_text(8, y + 4 * dy, "Batt", label, bg, 1);
-  if (ui->battery_valid) {
-    gui_printf(80, y + 4 * dy, ui->battery_pct > 20u ? good : bad, bg, 2,
-               "%lu%%", (unsigned long)ui->battery_pct);
+  if (batt.valid) {
+    gui_printf(80, y + 4 * dy, batt.pct > 20u ? good : bad, bg, 2,
+               "%lu%%", (unsigned long)batt.pct);
     gui_printf(132, y + 4 * dy + 4, value, bg, 1, "%lu.%02luV",
-               (unsigned long)(ui->battery_mv / 1000u),
-               (unsigned long)((ui->battery_mv % 1000u) / 10u));
+               (unsigned long)(batt.mv / 1000u),
+               (unsigned long)((batt.mv % 1000u) / 10u));
   } else {
     gui_text(80, y + 4 * dy, "--", label, bg, 2);
   }
@@ -223,7 +230,6 @@ void app_gui_task(void *arg)
     ui_state_t *ui = app_ui_lock();
 
     ui->uptime_ms = millis();
-    ui->charger = charger_present();
     ui->frames++;
     /* Display mirror of the board-level calibration (ui -> cal lock order;
      * the calibration module never takes the ui lock, so this cannot
@@ -332,19 +338,6 @@ void app_scope_view(scope_view_t *out)
   app_ui_unlock();
 }
 
-void app_battery_view(battery_view_t *out)
-{
-  ui_state_t *ui = app_ui_lock();
-  out->valid = ui->battery_valid;
-  out->raw = ui->battery_raw;
-  out->raw_min = ui->battery_raw_min;
-  out->raw_max = ui->battery_raw_max;
-  out->mv = ui->battery_mv;
-  out->pct = ui->battery_pct;
-  out->age_ms = out->valid ? millis() - ui->battery_ms : 0u;
-  app_ui_unlock();
-}
-
 void app_scope_print_csv(void)
 {
   /* Single console-task caller, so a file-static snapshot is enough and
@@ -368,7 +361,6 @@ void app_house_task(void *arg)
   TickType_t last_wake = xTaskGetTickCount();
   TickType_t held_since = 0;
   uint32_t start_ms = millis();
-  uint32_t next_batt_ms = start_ms;
   int held_key = 0;
 
   for (;;) {
@@ -407,28 +399,10 @@ void app_house_task(void *arg)
       held_key = 0;
     }
 
-    /* Battery: this task owns ADC1.  Sample once per second, like the stock
-     * 1 s power monitor; the GUI and the console only read the snapshot. */
-    if ((int32_t)(millis() - next_batt_ms) >= 0) {
-      uint16_t raw = 0;
-      next_batt_ms += 1000u;
-
-      if (battery_read(&raw) == 0) {
-        ui_state_t *batt = app_ui_lock();
-        if (!batt->battery_valid || raw < batt->battery_raw_min) {
-          batt->battery_raw_min = raw;
-        }
-        if (!batt->battery_valid || raw > batt->battery_raw_max) {
-          batt->battery_raw_max = raw;
-        }
-        batt->battery_raw = raw;
-        batt->battery_mv = battery_mv(raw);
-        batt->battery_pct = battery_percent(batt->battery_mv);
-        batt->battery_ms = millis();
-        batt->battery_valid = 1;
-        app_ui_unlock();
-      }
-    }
+    /* Battery: battery_poll() keeps the 1 s cadence (like the stock power
+     * monitor) and publishes the module snapshot; this task owns ADC1 and is
+     * the only caller.  The GUI and the console read the snapshot. */
+    (void)battery_poll(millis());
 
     /* DAC: confirm the DMA-driven sine is running, otherwise fall back to
      * software stepping like the bare-metal build did. */
