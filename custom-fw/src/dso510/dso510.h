@@ -92,7 +92,18 @@ typedef enum {
   DSO510_TRIG_FALLING = 1,
 } dso510_trigger_edge_t;
 
+/* Input coupling (PC5 on the analog front end): pulled low = AC, pulled high
+ * = DC.  dso510_scope_init() selects AC, which is the factory setting and the
+ * mode the probe calibration and the test page assume. */
+typedef enum {
+  DSO510_COUPLING_AC = 0,
+  DSO510_COUPLING_DC = 1,
+} dso510_coupling_t;
+
 int dso510_scope_init(void);
+void dso510_scope_set_coupling(dso510_coupling_t coupling);
+dso510_coupling_t dso510_scope_coupling(void);
+const char *dso510_scope_coupling_name(dso510_coupling_t coupling);
 int dso510_scope_capture(uint8_t *buf, uint32_t count, uint32_t sample_rate);
 uint32_t dso510_scope_last_rate(void);
 uint32_t dso510_scope_find_trigger(const int16_t *buf, uint32_t count,

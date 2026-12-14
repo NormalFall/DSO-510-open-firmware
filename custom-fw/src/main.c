@@ -86,6 +86,7 @@ static void print_help(void)
   uart_puts("  (physical MODE+OK toggles the status/test page)\r\n");
   uart_puts("  cal [clear]  probe calibration applied to captures\r\n");
   uart_puts("  frontend [n]  analog front-end range 0..9 (default from settings)\r\n");
+  uart_puts("  coupling [ac|dc]  input coupling: AC (default) or DC\r\n");
   uart_puts("  shot        stream the framebuffer as raw RGB565 (tools/screenshot.py)\r\n");
   uart_puts("  off         power off (drives PD3 low)\r\n");
   uart_puts("  iap hold    reset and wait for OK-held (physical key)\r\n");
@@ -434,12 +435,33 @@ static void cmd_frontend(const char *args)
 
   uart_printf("frontend: range %d (saved %d)\r\n", frontend_range(),
               frontend_saved_range());
-  uart_printf("  PC4=%d PC5=%d PE6=%d PE5=%d PE4=%d (pull up=1)\r\n",
+  uart_printf("  PC4=%d PC5=%d PE6=%d PE5=%d PE4=%d (high=1)\r\n",
               (int)((GPIOC->odt >> 4) & 1u), (int)((GPIOC->odt >> 5) & 1u),
               (int)((GPIOE->odt >> 6) & 1u), (int)((GPIOE->odt >> 5) & 1u),
               (int)((GPIOE->odt >> 4) & 1u));
   uart_printf("  CFG  GPIOC=%08lX GPIOE=%08lX\r\n",
               (unsigned long)GPIOC->cfglr, (unsigned long)GPIOE->cfglr);
+}
+
+/* Input coupling (PC5).  AC is the factory setting and the one the probe
+ * calibration and the test page assume; DC is the stock app's other setting. */
+static void cmd_coupling(const char *args)
+{
+  const char *p = args;
+  while (*p == ' ') p++;
+  if (*p != '\0') {
+    if (strcmp(p, "ac") == 0 || strcmp(p, "AC") == 0) {
+      dso510_scope_set_coupling(DSO510_COUPLING_AC);
+    } else if (strcmp(p, "dc") == 0 || strcmp(p, "DC") == 0) {
+      dso510_scope_set_coupling(DSO510_COUPLING_DC);
+    } else {
+      uart_puts("usage: coupling [ac|dc]\r\n");
+      return;
+    }
+  }
+  uart_printf("coupling: %s (PC5=%d)\r\n",
+              dso510_scope_coupling_name(dso510_scope_coupling()),
+              (int)((GPIOC->odt >> 5) & 1u));
 }
 
 static void handle_command(const char *cmd)
@@ -534,6 +556,9 @@ static void handle_command(const char *cmd)
     cmd_shot();
   } else if (strcmp(cmd, "frontend") == 0 || strncmp(cmd, "frontend ", 9) == 0) {
     cmd_frontend(cmd + 8);
+  } else if (strcmp(cmd, "coupling") == 0 ||
+             strncmp(cmd, "coupling ", 9) == 0) {
+    cmd_coupling(cmd + 8);
   } else if (strncmp(cmd, "scope", 5) == 0) {
     cmd_scope(cmd + 5);
   } else if (strcmp(cmd, "selftest") == 0) {
@@ -788,7 +813,8 @@ int main(void)
   uart_printf("analog front end ready (range %d, stock saved %d)\r\n",
               frontend_range(), frontend_saved_range());
   dso510_scope_init();
-  uart_puts("scope front end ready (PB0-7 data, PB8 clock)\r\n");
+  uart_printf("scope front end ready (PB0-7 data, PB8 clock, coupling %s)\r\n",
+              dso510_scope_coupling_name(dso510_scope_coupling()));
 
   int batt_rc = battery_init();
   {

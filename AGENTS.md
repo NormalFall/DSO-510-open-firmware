@@ -107,6 +107,14 @@ Behavioural statements only - no sizes, no hashes:
 - The analog front end works: with the probe on the CAL output the scope sees
   a 1 kHz square wave, and the ten range codes produce the attenuation ladder
   above.  Without `frontend_init()` the input floated (mean ≈ 18, no signal).
+- Input coupling works: `coupling dc` sets PC5 high and DC-couples the input,
+  `coupling ac` (the boot default) restores the AC-coupled baseline.  Measured
+  on the DAC loopback (1 kHz / 20 % / 2900 mVpp square, range 1): AC reads
+  min 100 / mean 130 / max 242 counts, DC shifts the whole waveform up
+  (min 136 / mean 162, clipping at 255).  PC5 must be driven push-pull - the
+  stock boot code configures it as an output, and the input pull used for the
+  range pins does not move the coupling switch.  The probe calibration, the
+  loop test and the trigger test force AC and restore the previous choice.
 - The capture pipeline applies the calibration: before a measurement `scope`
   dumps raw counts (`min=80 max=192 unit=counts`); after it the same signal
   comes back as millivolts (`min=-1500 max=1681 unit=mV`, bias removed), and
@@ -181,6 +189,12 @@ Behavioural statements only - no sizes, no hashes:
   with a `> ` prompt.
 - The `scope` task owns TMR4 and DMA1 channel 7.  Do not call
   `dso510_scope_capture()` from another task; use `app_scope_capture()`.
+  Input coupling is **board level and owned by `src/dso510/scope.c`**
+  (`dso510_scope_set_coupling()` / `dso510_scope_coupling()`): PC5 is driven
+  low for AC (factory setting, selected by `dso510_scope_init()`) and high for
+  DC, as a push-pull output.  Do not drive PC5 from another module.  The probe
+  calibration, the loop test and the trigger test save the coupling, force AC
+  and restore it, like they already do with the front-end range.
 - The `siggen` task is what makes the signal generator usable: it calls
   `siggen_poll(millis())` every 20 ms, which verifies that DMA2 C3 is really
   moving samples and falls back to stepping the DAC from software when it is
@@ -243,7 +257,11 @@ Behavioural statements only - no sizes, no hashes:
   console output.  `scope_view_t` therefore carries `int16_t` samples in mV
   (`mv == 1`) or raw counts (`mv == 0`), and the test page's numbers are a
   display mirror in `ui_state_t.cal` refreshed by the gui task (lock order
-  ui -> cal; the calibration module never takes the ui lock).
+  ui -> cal; the calibration module never takes the ui lock).  The calibration
+  is measured with the front end forced to AC, so its `bias` is the AC-coupled
+  mid-scale level: after `coupling dc` the same conversion still applies, and
+  the millivolt zero stays the AC baseline (the DC level shows up as an
+  offset), which is why calibrated measurements are an AC-mode feature.
 - Anything that copies `scope_view_t` (~2 KiB) must use a static: the console
   task stack is 3 KiB (`cmd_scope`/`selftest` share one file-static view).
 - `ui_state_t` is shared through `app_ui_lock()`/`app_ui_unlock()`.  Do not
@@ -441,10 +459,14 @@ hard that the power button does not respond; then disconnect battery/USB).
     0xAB (release power-down), 0x66 (enable reset), 0x99 (reset).
 - External ADC: 3PA1030 parallel data PB0–PB7, sample clock PB8 (TMR4_CH3),
   trigger PA0 (EXINT0).
-- **Analog front end / input divider:** PC4, PE6, PE5 and PE4 select the range,
-  PC5 is a strap.  The switch inputs are high impedance, so they are driven by
+- **Analog front end / input divider:** PC4, PE6, PE5 and PE4 select the range;
+  PC5 selects the input coupling (low = AC, high = DC; the stock app's
+  `Coupling: AC/DC` item and the saved byte at `0x08006001` drive this pin).
+  The range pins are high impedance, so they are driven by
   the pin *pull direction* (SCR/CLR while the pin is an input with
-  pull-up/pull-down), exactly like the stock `FUN_08008834`.  Range code table
+  pull-up/pull-down), exactly like the stock `FUN_08008834`.  PC5 is different:
+  the stock boot code configures it as a push-pull output, and an input pull is
+  too weak to move the coupling switch.  Range code table
   (bit3 PC4, bit2 PE6, bit1 PE5, bit0 PE4, high = pull-up):
 
   ```text
@@ -456,9 +478,12 @@ hard that the power button does not respond; then disconnect battery/USB).
   (`*(uint32_t *)0x08006000 >> 16`, 0..9).  Measured with a probe on the CAL
   output (1 kHz square, 512 samples at 100 kHz, counts p-p): code 1 ≈ 173,
   0 ≈ 81, 6 ≈ 84, 7 ≈ 42, 2 ≈ 35, 8 ≈ 18, 3 ≈ 17, 4/9 ≈ 9 - five ~2x
-  attenuation steps in two banks.  The front end is AC coupled and biased at
-  mid-scale (mean ≈ 128-132), so **DC levels cannot be measured**; calibrate
-  amplitude (Vpp), not a DC offset.
+  attenuation steps in two banks.  The firmware always starts in AC (PC5 low,
+  the factory setting) and is biased at mid-scale (mean ≈ 128-132), so **DC
+  levels cannot be measured** in the default mode; calibrate amplitude (Vpp),
+  not a DC offset.  `coupling dc` drives PC5 high as the stock app's other
+  setting does; the probe calibration and the test page force AC and restore
+  whatever was selected.
 - Keys: K1 PD2 (PWR), K2 PC9 (RUN), K3 PC7 (UP), K4 PC8 (DOWN),
   K5 PC6 (MODE), K6 PD13 (AUTO), K7 PB15 (RIGHT), K8 PB14 (OK),
   K9 PB13 (LEFT).  Codes 1..9; long press 0x0A..0x0E.
@@ -623,6 +648,7 @@ test [exit|reset|cal|report|ref <mV>|key <n>]
                 interactive test page (buttons + probe calibration)
 shot            stream the framebuffer as raw RGB565 over USB CDC
 frontend [n]    analog front-end range code 0..9 (no arg = print state)
+coupling [ac|dc]  input coupling: AC (default) or DC (no arg = print state)
 cal [clear]     probe calibration applied to captures (no arg = print state)
 update <len> <crc32>  stage and program a new app image
 ```
@@ -735,6 +761,7 @@ test               # test page: press the eight test buttons, then calibrate
 test key 8         # inject OK: auto-range + measure the CAL signal
 test report        # button coverage + calibration result
 frontend 0         # analog front-end range code (0..9)
+coupling ac        # input coupling (AC at boot; `coupling dc` = stock DC)
 test exit          # back to the status page
 help
 ```

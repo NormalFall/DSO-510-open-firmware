@@ -7,6 +7,7 @@
  *   - trigger input:         PA0 = EXINT0 (optional)
  *   - capture DMA:           DMA1 channel 7, 8-bit, GPIOB.IDT -> memory
  *   - DMA request:           TMR4 overflow (flexible request id 0x4F)
+ *   - input coupling:        PC5 (low = AC, high = DC), see below
  *
  * This is a free-running capture.  Triggering is done in software on the
  * captured buffer; the stock app's EXINT0/TMR12 hardware trigger path can be
@@ -64,7 +65,53 @@ int dso510_scope_init(void)
   /* Keep TMR4 stopped until a capture starts. */
   TMR4->ctrl1 = 0;
   DMA_CH(DMA1_BASE, 7)->ctrl = 0;
+
+  /* AC is the factory setting; do not inherit the stock settings page. */
+  dso510_scope_set_coupling(DSO510_COUPLING_AC);
   return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Input coupling: AC / DC (PC5)                                      */
+/* ------------------------------------------------------------------ */
+/* The stock app's `Coupling: AC/DC` item drives PC5: low = AC (the factory
+ * setting), high = DC.  The stock boot code configures PC5 as a push-pull
+ * output (`main` @ 0x802a5be); measured on hardware, the input pull that the
+ * custom range pins use is too weak to move the coupling switch, so this
+ * function drives it push-pull as well (DAC square 1 kHz / 20 % / 2900 mVpp
+ * looped into the probe at range 1: AC reads min 100, mean 130, max 242
+ * counts, DC shifts the whole waveform up to min 136, mean 162, clipping at
+ * 255).  The stock app also saved the choice in the settings page at
+ * 0x08006001, but the custom firmware always starts in AC instead, because the
+ * probe calibration and the test page measure an AC-coupled baseline.  PC5 is
+ * owned by this module: do not drive it anywhere else. */
+static dso510_coupling_t g_coupling = DSO510_COUPLING_AC;
+
+void dso510_scope_set_coupling(dso510_coupling_t coupling)
+{
+  CRM_APB2EN |= CRM_APB2EN_GPIOC;
+
+  /* The stock boot code configures PC5 as a push-pull output; an input pull
+   * is not enough to drive the coupling switch. */
+  gpio_config(GPIOC, 1u << 5, GPIO_CFG_OUT_PP);
+
+  if (coupling == DSO510_COUPLING_DC) {
+    gpio_set(GPIOC, 1u << 5); /* high: DC */
+    g_coupling = DSO510_COUPLING_DC;
+  } else {
+    gpio_clear(GPIOC, 1u << 5); /* low: AC */
+    g_coupling = DSO510_COUPLING_AC;
+  }
+}
+
+dso510_coupling_t dso510_scope_coupling(void)
+{
+  return g_coupling;
+}
+
+const char *dso510_scope_coupling_name(dso510_coupling_t coupling)
+{
+  return coupling == DSO510_COUPLING_DC ? "DC" : "AC";
 }
 
 /* The external ADC needs its sample clock to be running before it produces

@@ -349,6 +349,12 @@ static void test_cal_run(void)
   dso510_cal_get(&previous);
   dso510_cal_clear();
 
+  /* The CAL output is AC coupled out of the factory: force it so a
+   * `coupling dc` left by the console cannot skew the measured bias, and put
+   * the previous choice back when the sweep is over. */
+  dso510_coupling_t coupling_prev = dso510_scope_coupling();
+  dso510_scope_set_coupling(DSO510_COUPLING_AC);
+
   int best_range = -1;
   int32_t best_pp = 0, best_mean = 0;
   int rc = 0;
@@ -408,6 +414,8 @@ static void test_cal_run(void)
   ui->test.swept = swept;
   ui->test.cal_state = ok ? TEST_CAL_DONE : TEST_CAL_FAIL;
   app_ui_unlock();
+
+  dso510_scope_set_coupling(coupling_prev);
 
   if (rc != 0) {
     uart_printf("test: calibration capture failed (rc=%d)\r\n", rc);
@@ -831,10 +839,12 @@ static void test_loop_run(void)
   dso510_cal_clear();
 
   int range_prev = frontend_range();
+  dso510_coupling_t coupling_prev = dso510_scope_coupling();
   siggen_state_t gen_prev;
   siggen_snapshot(&gen_prev);
 
   frontend_set_range(1); /* most sensitive range that still has headroom */
+  dso510_scope_set_coupling(DSO510_COUPLING_AC); /* windows assume AC */
   delay_ms(20u);
 
   uint32_t pass_mask = 0u;
@@ -914,6 +924,7 @@ static void test_loop_run(void)
 
   /* Back to how the page was found. */
   frontend_set_range(range_prev);
+  dso510_scope_set_coupling(coupling_prev);
   siggen_set_wave(gen_prev.wave);
   siggen_set_frequency(gen_prev.hz);
   siggen_set_amplitude(gen_prev.mv);
@@ -1139,10 +1150,12 @@ void app_test_trigger_run(void)
   dso510_cal_clear();
 
   int range_prev = frontend_range();
+  dso510_coupling_t coupling_prev = dso510_scope_coupling();
   siggen_state_t gen_prev;
   siggen_snapshot(&gen_prev);
 
   frontend_set_range(1);
+  dso510_scope_set_coupling(DSO510_COUPLING_AC); /* mid-level is AC based */
   siggen_set_wave(SIGGEN_SQUARE);
   siggen_set_frequency(1000u);
   siggen_set_amplitude(2900u);
@@ -1156,6 +1169,7 @@ void app_test_trigger_run(void)
 
   /* Back to how the page was found. */
   frontend_set_range(range_prev);
+  dso510_scope_set_coupling(coupling_prev);
   siggen_set_wave(gen_prev.wave);
   siggen_set_frequency(gen_prev.hz);
   siggen_set_amplitude(gen_prev.mv);

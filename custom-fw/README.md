@@ -254,7 +254,7 @@ Key API groups:
 | keys | `keys_init`, `keys_scan`, `key_is_down` |
 | DAC / signal generator | `siggen_init`, `siggen_start`, `siggen_stop`, `siggen_set_wave`, `siggen_set_frequency`, `siggen_set_amplitude`, `siggen_set_duty`, `siggen_snapshot`, `siggen_poll`, `siggen_wave_name`, `siggen_wave_from_name` |
 | buzzer | `buzzer_init`, `buzzer_on`, `buzzer_off`, `buzzer_beep(ms)`, `buzzer_is_on` |
-| scope | `dso510_scope_init`, `dso510_scope_capture`, `dso510_scope_find_trigger`, `dso510_scope_print_csv` |
+| scope | `dso510_scope_init`, `dso510_scope_set_coupling`, `dso510_scope_coupling`, `dso510_scope_coupling_name`, `dso510_scope_capture`, `dso510_scope_find_trigger`, `dso510_scope_print_csv` |
 | calibration | `dso510_cal_init`, `dso510_cal_get`, `dso510_cal_set`, `dso510_cal_clear`, `dso510_cal_valid`, `dso510_cal_apply` |
 | front end | `frontend_init`, `frontend_set_range`, `frontend_range`, `frontend_saved_range` |
 | battery | `battery_init`, `battery_poll`, `battery_snapshot`, `battery_voltage_mv`, `battery_percent_estimate`, `battery_charging`, `battery_read`, `battery_mv`, `battery_adc_mv`, `battery_percent`, `battery_percent_charging`, `battery_selftest` |
@@ -565,11 +565,22 @@ available in two banks (PC4 high/low).  `frontend [n]` selects a code by hand
 and prints the switch state; the default after boot comes from the stock
 settings page (`0x08006000 >> 16`).
 
+Input coupling is separate from the range and lives in `src/dso510/scope.c`:
+PC5 driven low is AC (the factory setting and what `dso510_scope_init()`
+selects at boot), driven high is DC.  `coupling [ac|dc]` prints/sets it; the
+stock app's `Coupling: AC/DC` item and its saved byte at `0x08006001` do the
+same thing.  PC5 must be a push-pull output (the stock boot code configures it
+that way): an input pull is too weak to move the switch.  The probe calibration
+and the test page save the coupling, force AC and restore it.  The stored
+calibration bias is the AC-coupled mid-scale level, so `coupling dc` keeps the
+same mV conversion and its zero stays the AC baseline - calibrated mV readings
+are an AC-mode feature.
+
 ### Analog front-end note
 
 The input divider is switched by four pins that the firmware drives through
 their *pull direction* (the switch inputs are high impedance): PC4, PE6, PE5
-and PE4, plus the PC5 strap.  The stock app does this in `FUN_08008834`; the
+and PE4.  The stock app does this in `FUN_08008834`; the
 custom firmware ignored it at first, which left the front end unconfigured and
 the ADC input floating - captures were noise near the bottom of the range and
 no probe signal ever arrived.  `frontend_init()` in `src/dso510/dso510.c` now applies
@@ -744,6 +755,7 @@ selftest    run peripheral checks
 test        interactive test page: buttons + probe calibration
 test exit   leave the test page (also: reset/cal/report/ref <mVpp>/key <n>)
 frontend [n]  select the analog front-end range code 0..9
+coupling [ac|dc]  input coupling (AC at boot; DC is the stock app's other mode)
 shot        stream the framebuffer as raw RGB565 (tools/screenshot.py)
 off         power off (PD3 low)
 iap hold    prompt, reset after 2 s (hold OK through the reset)
@@ -854,14 +866,17 @@ input and capture it with the scope:
 
 ```text
 frontend 1                 # most sensitive range that still has headroom
+coupling ac                # AC is the default; `coupling dc` = stock DC mode
 siggen sine 1000 2900      # start it: scope 512 100000 -> ~136 counts p-p
 siggen square 1000 2900 20 # captured high time is exactly 20 %
 siggen saw 1000 2900       # one rising ramp per period
 siggen off                 # p-p collapses to the noise floor
 ```
 
-The front end is AC coupled, so this measures amplitude, shape, duty and
-frequency (not the DAC's 1.65 V midpoint).  The DAC output is unbuffered
+The front end is AC coupled by default (`coupling dc` selects the stock app's
+other mode; the trace then carries the input's DC level as well), so this
+measures amplitude, shape, duty and frequency (not the DAC's 1.65 V midpoint).
+The DAC output is unbuffered
 (`D1OBDIS`, as in the stock app), which delivers ~78 % of the programmed
 amplitude into the front end; enabling the internal buffer halves it, so leave
 `D1OBDIS` set.

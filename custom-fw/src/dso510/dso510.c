@@ -876,10 +876,11 @@ int iap_request(void)
 /* Analog front end: input range / attenuator switch                   */
 /* ------------------------------------------------------------------ */
 /* Recovered from the stock app (`FUN_08008834`).  PC4, PE6, PE5 and PE4
- * select the input divider; PC5 is a separate strap.  The switch control
- * inputs are high impedance, so the stock firmware configures them as inputs
- * and uses the *pull* direction (SCR/CLR while the pin is a pull-up/pull-down
- * input) to drive them.
+ * select the input divider; PC5 is the input coupling (AC/DC) and is owned by
+ * the scope module (`src/dso510/scope.c`).  The switch control inputs are high
+ * impedance, so the stock firmware configures them as inputs and uses the
+ * *pull* direction (SCR/CLR while the pin is a pull-up/pull-down input) to
+ * drive them.
  *
  * The custom firmware did not do this at all: the pins stayed in their reset
  * state, no divider was selected and the ADC input floated - captures were
@@ -954,15 +955,5 @@ int frontend_range(void)
 void frontend_init(void)
 {
   CRM_APB2EN |= CRM_APB2EN_GPIOC | CRM_APB2EN_GPIOE;
-
-  /* PC5 is a strap, not part of the divider: the stock app pulls it low when
-   * the low byte of the saved settings is 0 (the factory value). */
-  gpio_config(GPIOC, 1u << 5, GPIO_CFG_IN_PULL);
-  if (((*(volatile uint32_t *)FRONTEND_SETTINGS_ADDR >> 8) & 0xFFu) == 0u) {
-    gpio_clear(GPIOC, 1u << 5);
-  } else {
-    gpio_set(GPIOC, 1u << 5);
-  }
-
   frontend_set_range(frontend_saved_range());
 }

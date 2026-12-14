@@ -86,9 +86,9 @@ bits.
 | PB13 | input | up | key K9 | key scan table |
 | PB14 | input | up | key K8 | key scan table |
 | PB15 | input | up | key K7 | key scan table |
-| PC4 | output | up | unknown enable / strap | `main` @ `0x802A56C` |
+| PC4 | output | up | input divider range bit3 (`frontend`) | `main` @ `0x802A56C` |
 | PC3 | analog | — | analog input (ADC?) | `main` @ `0x802A7A2` |
-| PC5 | output | up | unknown enable / strap | `main` @ `0x802A5BE` |
+| PC5 | output | up | **input coupling** (low = AC, high = DC; stock `Coupling: AC/DC`) | `main` @ `0x802A5BE` |
 | PC6 | input | up | key K5 | key scan table |
 | PC7 | input | up | key K3 | key scan table |
 | PC8 | input | up | key K4 | key scan table |
@@ -104,7 +104,7 @@ bits.
 | PD12 | output | up | **W25Q64 chip select** (active low) | `FUN_08024C34` |
 | PD13 | input | up | key K6 | key scan table |
 | PE7–PE15 | AF | none | XMC 16-bit data/control | `main` @ `0x802954A` (mask `0xFF80`) |
-| PE4, PE5, PE6 | output | up | unknown enables (configured after LCD init) | `main` @ `0x802A57C/588/594` |
+| PE4, PE5, PE6 | output | up | input divider range bits 0..2 (configured after LCD init) | `main` @ `0x802A57C/588/594` |
 
 The application **does** configure the XMC pins, through `gpio_init()` calls in
 `main` at `0x802952E`, `0x802954A` and `0x8029574`.  Missing this mux is what
