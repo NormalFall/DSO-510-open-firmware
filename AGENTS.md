@@ -198,7 +198,13 @@ Behavioural statements only - no sizes, no hashes:
   console output.  Do not scan the pins from the console, the GUI or the test
   page again - add an event instead.  Raw state stays readable through
   `key_is_down()` (GUI, `keys`, `selftest`) and `app_key_flush()` empties the
-  queue between tests (`keys flush`, `test reset`, page switches).
+  queue between tests (`keys flush`, `test reset`, page switches).  **One
+  deliberate exception:** while the generator loop test runs, the console task
+  is inside `test_loop_run()`, so the run drains the queue itself
+  (`test_loop_cancel_requested()` in `src/page/app_test.c`) between cases to
+  keep the 16 slots from filling and to see the cancel hold.  It forwards
+  PRESS events to `app_test_key()` (button coverage) and drops everything else
+  on purpose - do not add page switches or resets there.
 - **PWR (K1/PD2) is not an event.**  The pin is EXINT2 (IOMUX EXINT source 3
   = port D, falling edge, NVIC IRQ 8 at priority 0).  `power_key_init()` sets
   it up but leaves the line disabled; the `buttons` task calls
@@ -243,15 +249,18 @@ Behavioural statements only - no sizes, no hashes:
   posts one CHORD event when both are down (either press order works) and
   suppresses HOLD/LONG_PRESS for that pair, so holding the chord never starts
   a test or resets the device.  The console handles the CHORD event and the
-  page switch flushes the event queue.
+  page switch flushes the event queue.  `app_test_active()` is true for both
+test pages, so a chord on the loop-test progress page leaves to the status
+  page (a run cannot be interrupted that way - the console is inside it).
 - The test page (`src/page/app_test.c`) is driven by the console task only:
-  `app_test_key()` is called for PRESS (button coverage only) and
-  `app_test_hold()` for the HOLD event of RUN/OK (it runs the calibration or
-  the loop test), and its captures go through `app_scope_capture()` so the
-  `scope` task stays the only owner of TMR4/DMA1.  `app_test_draw()` is called
-  from the `gui` task only.  Do not call `dso510_scope_capture()` directly from
-  the test code, and do not run a capture while holding the ui mutex (the GUI
-  would freeze).
+  `app_test_key()` is called for PRESS (button coverage, plus the OK press
+  that closes the loop-test page) and `app_test_hold()` for the HOLD event of
+  RUN/OK (it runs the calibration or the loop test), and its captures go
+  through `app_scope_capture()` so the `scope` task stays the only owner of
+  TMR4/DMA1.  `app_test_draw()` and `app_test_draw_run()` are called from the
+  `gui` task only.  Do not call `dso510_scope_capture()` directly from the test
+  code, and do not run a capture while holding the ui mutex (the GUI would
+  freeze).
 - A HOLD event starts the test **while the key is still down**; the buttons
   task posts it once per press, so holding longer does not repeat it.  The
   action is evaluated with `test_key_action()` at HOLD time (a test that is
@@ -262,7 +271,10 @@ Behavioural statements only - no sizes, no hashes:
   `app_test_key_inject()` behaves like a completed hold and starts the test
   immediately - that is what keeps `test key 2` scriptable.
 - The test page has three sections: button coverage, the probe calibration
-  (OK) and the generator **loop test** (RUN).  The loop test drives
+  (OK) and the generator **loop test** (RUN) - the last one is a single
+  summary line (`Loop test PASS/FAIL/cancelled N/8` + p-p); the per-waveform
+  checklist belongs to the loop-test page and to `test report`, not to this
+  page.  The loop test drives
   `siggen_*` for the eight waveforms, captures each one through
   `app_scope_capture()` and checks integer shape statistics against the
   per-waveform window table `s_loop_cases` (see the loopback bullet above).
@@ -274,6 +286,27 @@ Behavioural statements only - no sizes, no hashes:
   keep that save/restore when touching it, and keep the checklist in
   `ui_state_t.test`
   (page state), not in the siggen module.
+- The loop test has **its own page** (`APP_SCREEN_TEST_RUN`, drawn by
+  `app_test_draw_run()`).  `test_loop_run()` switches to it before the first
+  capture and remembers `test_loop_t.return_screen`, so the run can show
+  progress at all - the console task is blocked inside the run.  When the run
+  ends the page stays with the per-waveform rows and the "X/8 passed" count and
+  an OK press returns to the remembered page (`test_progress_dismiss()`); while
+  the run is still going that same press cancels it instead, see below
+  (`test_loop_t.cancelled`).  Cancelling is still a clean abort: the front-end
+  range, generator settings and probe calibration are restored and the run
+  prints `loop test cancelled, N/8 waveforms measured`.  Dismissing arms
+  `test_state_t.ignore_ok_hold_until` (`KEY_HOLD_MS + 500 ms`) because the
+  dismissing press is still down and would otherwise post a HOLD two seconds
+  later, which on the test page means "run the probe calibration".  Keep that
+  guard when changing the page flow.  A healthy run is over in about a second,
+  i.e. shorter than `KEY_HOLD_MS`, so an **OK press** cancels
+  (`test_loop_cancel_requested()` takes the PRESS event it drains; the 2 s HOLD
+  event cancels too, for a run that drags) and a cancel **returns to the page
+  the test was started from** instead of parking on the progress page - the
+  partial verdicts survive in `ui_state_t.test.loop` for `test report`.  Do not
+  turn the cancel back into a hold requirement: at 2 s it can never complete
+  inside a healthy run.
 - `shot` holds the ui mutex for the duration of the 153600-byte dump (that is
   what keeps the framebuffer consistent) and writes the payload with
   `usb_serial_putc()` only - never through `uart_putc()`, which would block on

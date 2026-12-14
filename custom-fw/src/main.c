@@ -73,13 +73,15 @@ static void print_help(void)
   uart_puts("  scope [n] [hz]  capture external ADC and print CSV\r\n");
   uart_puts("  battery     battery voltage, capacity, charger state\r\n");
   uart_puts("  selftest    run peripheral checks\r\n");
-  uart_puts("  test        interactive test screen: buttons + probe calibration\r\n");
+  uart_puts("  test        interactive test screen: buttons, probe cal, loop "
+            "test\r\n");
   uart_puts("  test exit   leave the test screen\r\n");
   uart_puts("  test reset  clear the button coverage and calibration results\r\n");
   uart_puts("  test cal    restart the probe calibration wizard\r\n");
   uart_puts("  test report print the test screen results\r\n");
   uart_puts("  test ref [mVpp]  CAL signal amplitude, default 3000 mVpp\r\n");
   uart_puts("  test key <n>  inject a press (2..9; PWR powers the device off)\r\n");
+  uart_puts("              the loop test (RUN) has a progress page; OK returns\r\n");
   uart_puts("  (physical MODE+OK toggles the status/test page)\r\n");
   uart_puts("  cal [clear]  probe calibration applied to captures\r\n");
   uart_puts("  frontend [n]  analog front-end range 0..9 (default from settings)\r\n");

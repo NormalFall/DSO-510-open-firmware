@@ -125,7 +125,7 @@ static void draw_header(const ui_state_t *ui)
 {
   gui_fill_rect(0, 0, 320, 24, 0x001F);
   gui_text(6, 4,
-           ui->screen == APP_SCREEN_TEST ? "DSO-510 TEST" : "DSO-510 RTOS",
+           ui->screen == APP_SCREEN_STATUS ? "DSO-510 RTOS" : "DSO-510 TEST",
            0xFFFF, 0x001F, 2);
   gui_printf(212, 8, 0xC618, 0x001F, 1, "boot %lu",
              (unsigned long)s_boot_count);
@@ -226,6 +226,9 @@ static void draw_ui(const ui_state_t *ui)
   draw_header(ui);
   if (ui->screen == APP_SCREEN_TEST) {
     app_test_draw(ui);
+  } else if (ui->screen == APP_SCREEN_TEST_RUN) {
+    /* The loop test draws its own progress page while it runs. */
+    app_test_draw_run(ui);
   } else {
     draw_status_page(ui);
   }

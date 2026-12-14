@@ -11,6 +11,14 @@
  * the debouncing and timing and posts one HOLD event per press; app_test_hold()
  * runs the test from that event.
  *
+ * The loop test has a page of its own (APP_SCREEN_TEST_RUN): it goes there
+ * when the run starts, shows one row per waveform plus "X/Y passed" while the
+ * console task is inside the run, and OK returns to the page the test was
+ * started from.  Holding OK for KEY_HOLD_MS cancels a run that is still going
+ * - the run drains the button queue between cases itself (the console task is
+ * blocked inside test_loop_run() and cannot), which is the one deliberate
+ * exception to "the console task is the only queue consumer".
+ *
  * Design rules (see AGENTS.md):
  *   - the test state lives in ui_state_t and is only touched under the ui
  *     mutex, so the GUI task can draw a snapshot while keys are handled;
@@ -114,9 +122,32 @@ static uint32_t key_bit(int key)
 int app_test_active(void)
 {
   ui_state_t *ui = app_ui_lock();
-  int active = ui->screen == APP_SCREEN_TEST;
+  int active = (ui->screen == APP_SCREEN_TEST) ||
+               (ui->screen == APP_SCREEN_TEST_RUN);
   app_ui_unlock();
   return active;
+}
+
+/* The loop test, and whether it is still running (one lock, so the two
+ * answers belong together).  Returns 1 when the progress page is shown. */
+static int test_progress_busy(int *busy)
+{
+  ui_state_t *ui = app_ui_lock();
+  int shown = ui->screen == APP_SCREEN_TEST_RUN;
+  *busy = ui->test.loop.running;
+  app_ui_unlock();
+  return shown;
+}
+
+/* A HOLD that belongs to a press the loop-test page already consumed must not
+ * start anything on the page it returned to (see the field comment in
+ * dso510_rtos.h). */
+static int test_ok_hold_ignored(void)
+{
+  ui_state_t *ui = app_ui_lock();
+  int ignored = (int32_t)(ui->test.ignore_ok_hold_until - millis()) > 0;
+  app_ui_unlock();
+  return ignored;
 }
 
 uint32_t app_test_ref_mv(void)
@@ -172,9 +203,37 @@ void app_test_exit(void)
   app_key_flush();
   ui_state_t *ui = app_ui_lock();
   ui->screen = APP_SCREEN_STATUS;
+  ui->test.loop.running = 0;
+  ui->test.loop.return_screen = APP_SCREEN_TEST;
   app_ui_unlock();
 
   uart_puts("test: back to the status page\r\n");
+  app_ui_refresh();
+}
+
+/* Leave the loop-test progress page and return to the page the test was
+ * started from (the test page in practice).  Called from the console task when
+ * OK is pressed there, or when a HOLD arrives after the run already finished. */
+static void test_progress_dismiss(void)
+{
+  app_key_flush();
+
+  ui_state_t *ui = app_ui_lock();
+  uint8_t back = ui->test.loop.return_screen;
+  if (back != APP_SCREEN_TEST && back != APP_SCREEN_STATUS) {
+    back = APP_SCREEN_TEST;
+  }
+  ui->screen = back;
+  ui->test.loop.running = 0;
+  ui->test.loop.return_screen = APP_SCREEN_TEST;
+  /* The OK press that closed this page is still down: the buttons task posts
+   * its HOLD two seconds later, and on the test page a HOLD means "run the
+   * probe calibration".  Swallow that one. */
+  ui->test.ignore_ok_hold_until = millis() + KEY_HOLD_MS + 500u;
+  app_ui_unlock();
+
+  uart_printf("test: loop test page closed, back on the %s page\r\n",
+              back == APP_SCREEN_TEST ? "test" : "status");
   app_ui_refresh();
 }
 
@@ -194,6 +253,11 @@ void app_test_reset(void)
   ui->test.loop.running = 0;
   ui->test.loop.error = 0;
   ui->test.loop.pp = 0u;
+  ui->test.loop.cancelled = 0;
+  ui->test.loop.return_screen = APP_SCREEN_TEST;
+  ui->test.ignore_ok_hold_until = 0u;
+  /* The cleared results belong on the test page, not on the run page. */
+  ui->screen = APP_SCREEN_TEST;
   app_ui_unlock();
 
   dso510_cal_clear();
@@ -210,6 +274,9 @@ void app_test_start_cal(void)
   }
   ui->test.cal_state = TEST_CAL_IDLE;
   ui->test.cal_error = 0;
+  /* The wizard lives on the test page; the loop-test progress page is not
+   * where its prompts are drawn. */
+  ui->screen = APP_SCREEN_TEST;
   app_ui_unlock();
 
   uart_puts("test: hook the probe to the CAL output, hold OK ~2 s\r\n");
@@ -454,23 +521,30 @@ typedef struct {
 /* Windows: measured min..max widened by roughly 3 counts / 3 percent, so a
  * working unit passes with margin while a wrong waveform, a wrong frequency
  * or a missing probe fails.  Order: pp, duty, cross, period, flat, low, high,
- * levels, rise_over_fall. */
+ * levels, rise_over_fall.
+ *
+ * The `flat` windows for square/revstep/saw/sink were widened after they turned
+ * up as false FAILs on the bench unit: over ~20 back-to-back runs the share of
+ * flat steps drifts with the AC-coupled baseline (square 85..92, sink 87..94,
+ * revstep 83..89, saw 80..83), so their lower bounds now sit 4..6 points below
+ * the observed minimum instead of on it.  The checks that identify the
+ * waveform (duty, levels, ramp ratio, top/bottom share) are untouched. */
 static const loop_case_t s_loop_cases[] = {
     {"sine", SIGGEN_SINE, 50,
      RANGE(130, 144), RANGE(48, 52), RANGE(9, 11), RANGE(97, 103),
      RANGE(33, 50), RANGE(28, 35), RANGE(29, 36), RANGE(7, 8), 0},
     {"square", SIGGEN_SQUARE, 20,
      RANGE(138, 160), RANGE(16, 22), RANGE(9, 11), RANGE(97, 103),
-     RANGE(86, 96), RANGE(76, 84), RANGE(15, 22), RANGE(2, 2), 0},
+     RANGE(81, 95), RANGE(76, 84), RANGE(15, 22), RANGE(2, 2), 0},
     {"full", SIGGEN_FULL, 50,
      RANGE(130, 144), RANGE(63, 69), RANGE(19, 22), RANGE(47, 52),
      RANGE(13, 26), RANGE(10, 18), RANGE(41, 50), RANGE(6, 8), 0},
     {"revstep", SIGGEN_REV_STEP, 50,
      RANGE(135, 154), RANGE(46, 52), RANGE(9, 11), RANGE(97, 103),
-     RANGE(83, 95), RANGE(22, 30), RANGE(20, 28), RANGE(3, 6), 0},
+     RANGE(79, 95), RANGE(22, 30), RANGE(20, 28), RANGE(3, 6), 0},
     {"saw", SIGGEN_SAWTOOTH, 50,
      RANGE(132, 152), RANGE(48, 57), RANGE(9, 11), RANGE(96, 104),
-     RANGE(81, 93), RANGE(14, 26), RANGE(22, 32), RANGE(6, 8), 5},
+     RANGE(76, 93), RANGE(14, 26), RANGE(22, 32), RANGE(6, 8), 5},
     {"half", SIGGEN_HALF, 50,
      RANGE(130, 145), RANGE(29, 35), RANGE(9, 11), RANGE(97, 103),
      RANGE(52, 65), RANGE(52, 63), RANGE(17, 27), RANGE(2, 4), 0},
@@ -479,7 +553,7 @@ static const loop_case_t s_loop_cases[] = {
      RANGE(52, 65), RANGE(56, 68), RANGE(9, 16), RANGE(3, 5), 0},
     {"sink", SIGGEN_SINK_PULSE, 20,
      RANGE(137, 161), RANGE(16, 22), RANGE(9, 11), RANGE(97, 103),
-     RANGE(86, 96), RANGE(76, 84), RANGE(15, 22), RANGE(2, 2), 0},
+     RANGE(83, 97), RANGE(76, 84), RANGE(15, 22), RANGE(2, 2), 0},
 };
 
 _Static_assert(sizeof(s_loop_cases) / sizeof(s_loop_cases[0]) == TEST_LOOP_COUNT,
@@ -674,19 +748,76 @@ static const char *loop_check_name(int id)
   return s_loop_check_names[id];
 }
 
+/* When does OK cancel a run?
+ *
+ * A press is enough.  The buttons task posts its KEY_EVENT_HOLD (KEY_HOLD_MS,
+ * 2 s) and the run honours that too, but a healthy run is over in about a
+ * second (eight cases of LOOP_SETTLE_MS plus one capture each), so a 2 s hold
+ * could only ever arrive after the last case.  Pressing OK while the page is
+ * up therefore cancels - that is what the footer offers - and a cancel returns
+ * to the page the test was started from.  No pin is read for this: the press
+ * arrives as a normal event from the `buttons` task. */
+
+/* Drain the button queue while the run owns the console task.
+ *
+ * The console is inside test_loop_run() for the whole run, so nobody else can
+ * look at the queue: without this the 16 slots would fill with whatever the
+ * user presses during the test and the cancel could never be seen.  This is
+ * the one deliberate exception to "the console task is the only consumer".
+ * PRESS events still go through app_test_key() so the button-coverage test
+ * keeps counting; everything else is dropped on purpose (switching pages or
+ * resetting in the middle of a capture would pull TMR4/DMA1 out from under the
+ * scope task).  Returns 1 when OK asks to cancel the run. */
+static int test_loop_cancel_requested(void)
+{
+  key_event_t ev;
+  int cancel = 0;
+
+  while (app_key_receive(&ev)) {
+    switch (ev.kind) {
+    case KEY_EVENT_PRESS:
+      (void)app_test_key(ev.key);
+      if (ev.key == KEY_OK) {
+        cancel = 1;
+      }
+      break;
+    case KEY_EVENT_HOLD:
+      if (ev.key == KEY_OK) {
+        cancel = 1; /* the 2 s gesture, for a run that is slow enough */
+      }
+      break;
+    default:
+      break;
+    }
+  }
+  return cancel;
+}
+
 static void test_loop_run(void)
 {
   ui_state_t *ui = app_ui_lock();
+  /* The run gets its own page; remember where it was started so OK can put
+   * the UI back. */
+  if (ui->screen != APP_SCREEN_TEST_RUN) {
+    ui->test.loop.return_screen = ui->screen;
+  }
+  ui->screen = APP_SCREEN_TEST_RUN;
   ui->test.loop.running = 1;
+  ui->test.loop.cancelled = 0;
   ui->test.loop.done_mask = 0u;
   ui->test.loop.pass_mask = 0u;
   ui->test.loop.error = 0;
   ui->test.loop.pp = 0u;
   ui->test.loop.last = 0u;
   app_ui_unlock();
+
+  /* Stale edges (the RUN hold that started the run, earlier taps) must not
+   * count as a cancel. */
+  app_key_flush();
   app_ui_refresh();
 
   uart_puts("test: loop test, generator output wired into the probe input\r\n");
+  uart_puts("test: OK cancels the run\r\n");
 
   /* The windows are in raw counts: park the probe calibration (restored
    * below), and remember the front end and generator so the page is left
@@ -703,10 +834,17 @@ static void test_loop_run(void)
   delay_ms(20u);
 
   uint32_t pass_mask = 0u;
+  uint32_t done_mask = 0u;
   int rc = 0;
+  int cancelled = 0;
 
   for (uint32_t i = 0; i < TEST_LOOP_COUNT && rc == 0; i++) {
     const loop_case_t *c = &s_loop_cases[i];
+
+    if (test_loop_cancel_requested()) {
+      cancelled = 1;
+      break;
+    }
 
     siggen_set_wave(c->wave);
     siggen_set_frequency(1000u);
@@ -714,6 +852,13 @@ static void test_loop_run(void)
     siggen_set_duty(c->duty);
     siggen_start();
     delay_ms(LOOP_SETTLE_MS);
+
+    /* Once more after the settle: a hold that started during the waveform
+     * switch should not cost a capture. */
+    if (test_loop_cancel_requested()) {
+      cancelled = 1;
+      break;
+    }
 
     loop_stats_t st;
     st.pp = 0;
@@ -736,7 +881,8 @@ static void test_loop_run(void)
     }
 
     ui = app_ui_lock();
-    ui->test.loop.done_mask |= (1u << i);
+    done_mask |= (1u << i);
+    ui->test.loop.done_mask = done_mask;
     ui->test.loop.pass_mask = pass_mask;
     ui->test.loop.pp = (uint32_t)(st.pp < 0 ? 0 : st.pp);
     ui->test.loop.error = rc;
@@ -779,10 +925,15 @@ static void test_loop_run(void)
 
   ui = app_ui_lock();
   ui->test.loop.running = 0;
+  ui->test.loop.cancelled = (uint8_t)(cancelled ? 1 : 0);
   ui->test.loop.seq++;
   app_ui_unlock();
 
-  if (rc != 0) {
+  if (cancelled) {
+    uart_printf("test: loop test cancelled, %lu/%u waveforms measured\r\n",
+                (unsigned long)popcount_bits(done_mask, TEST_LOOP_COUNT),
+                (unsigned)TEST_LOOP_COUNT);
+  } else if (rc != 0) {
     uart_printf("test: loop test aborted: capture rc=%d\r\n", rc);
   } else if (pass_mask == (1u << TEST_LOOP_COUNT) - 1u) {
     uart_puts("test: loop test PASS (all 8 waveforms)\r\n");
@@ -792,7 +943,16 @@ static void test_loop_run(void)
   }
 
   test_refresh_view();
-  app_ui_refresh();
+
+  if (cancelled) {
+    /* A cancel is an abort, so do not park the user on a page they did not
+     * ask for: go straight back to the page the test was started from.  The
+     * partial verdicts stay in ui->test.loop for `test report`, and dismissing
+     * also arms the OK-hold guard for the key that is probably still down. */
+    test_progress_dismiss();
+  } else {
+    app_ui_refresh();
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -836,13 +996,20 @@ static void test_key_execute(int action)
   }
 }
 
-/* PRESS event: only button coverage.  The test itself is driven by the HOLD
- * event the buttons task posts after KEY_HOLD_MS, so a tap never starts a
- * capture sweep and the console is not blocked while the key is down. */
+/* PRESS event: button coverage, plus the "OK = leave" gesture of the loop-test
+ * progress page.  The tests themselves are driven by the HOLD event the
+ * buttons task posts after KEY_HOLD_MS, so a tap never starts a capture sweep
+ * and the console is not blocked while the key is down. */
 int app_test_key(int key)
 {
   if (!app_test_active()) {
     return 0;
+  }
+
+  int busy = 0;
+  if (test_progress_busy(&busy) && key == KEY_OK && !busy) {
+    test_progress_dismiss();
+    return 1;
   }
 
   uint32_t bit = key_bit(key);
@@ -863,10 +1030,30 @@ int app_test_key(int key)
 /* HOLD event: the button task saw RUN or OK stay down for KEY_HOLD_MS without
  * being part of a MODE+OK chord.  Run the test that button guards.  Called
  * from the console task (it is the only capture caller), so the test's own
- * console output stays ordered. */
+ * console output stays ordered.
+ *
+ * On the loop-test progress page this only ever runs when the console is
+ * *not* inside the run (a run owns the console for its whole duration, so a
+ * mid-run cancel has to come from test_loop_cancel_requested() inside
+ * test_loop_run()).  Here a HOLD therefore arrives after the run and simply
+ * closes the page, exactly like a tap on OK, so a long press there can never
+ * fall through to the probe calibration on the test page. */
 int app_test_hold(int key)
 {
   if (!app_test_active()) {
+    return 0;
+  }
+
+  if (key == KEY_OK && test_ok_hold_ignored()) {
+    return 0;
+  }
+
+  int busy = 0;
+  if (test_progress_busy(&busy)) {
+    if (key == KEY_OK && !busy) {
+      test_progress_dismiss();
+      return 1;
+    }
     return 0;
   }
 
@@ -882,7 +1069,9 @@ int app_test_hold(int key)
 }
 
 /* Console injection (`test key <n>`): there is no physical pin to hold, so the
- * injected press acts like a completed hold and starts the test immediately. */
+ * injected press acts like a completed hold and starts the test immediately.
+ * On the progress page it is only a press: OK closes the page, nothing else is
+ * armed there. */
 int app_test_key_inject(int key)
 {
   if (!app_test_active()) {
@@ -895,12 +1084,22 @@ int app_test_key_inject(int key)
   }
 
   ui_state_t *ui = app_ui_lock();
+  int progress = ui->screen == APP_SCREEN_TEST_RUN;
+  int busy = ui->test.loop.running;
   ui->test.pressed_mask |= bit;
   ui->test.press_count++;
   ui->test.last_key = key;
   app_ui_unlock();
 
   app_ui_refresh();
+  if (progress) {
+    /* On the progress page an injected key is only a press: OK closes the
+     * page once the run is over, nothing else is armed there. */
+    if (key == KEY_OK && !busy) {
+      test_progress_dismiss();
+    }
+    return 1;
+  }
   test_key_execute(test_key_action(key));
   return 1;
 }
@@ -922,11 +1121,13 @@ void app_test_report(void)
    * a mirror that the gui task refreshes. */
   dso510_cal_t c = ui->cal;
   int active = ui->screen == APP_SCREEN_TEST;
+  uint8_t screen = ui->screen;
   /* Loop-test results are shared page state: copy them under the lock, like
    * everything else above (they are read after the unlock no longer). */
   uint32_t loop_done = ui->test.loop.done_mask;
   uint32_t loop_pass = ui->test.loop.pass_mask;
   int loop_running = ui->test.loop.running;
+  int loop_cancelled = ui->test.loop.cancelled;
   uint32_t loop_pp = ui->test.loop.pp;
   uint8_t loop_why[TEST_LOOP_COUNT];
   for (uint32_t i = 0; i < TEST_LOOP_COUNT; i++) {
@@ -935,6 +1136,10 @@ void app_test_report(void)
   app_ui_unlock();
 
   uart_printf("test page : %s\r\n", active ? "active" : "not active");
+  uart_printf("screen    : %s\r\n",
+              screen == APP_SCREEN_STATUS ? "status"
+              : screen == APP_SCREEN_TEST ? "test"
+                                          : "loop test (progress)");
   uart_printf("buttons   : %lu/%u pressed (%lu events), last %s\r\n",
               (unsigned long)popcount_keys(seen), (unsigned)TEST_KEY_COUNT,
               (unsigned long)presses, key_name(last));
@@ -951,13 +1156,14 @@ void app_test_report(void)
   }
 
   if (loop_running) {
-    uart_puts("loop test : running (generator -> probe input)\r\n");
+    uart_puts("loop test : running on its own page (OK cancels)\r\n");
   } else if (loop_done == 0u) {
     uart_puts("loop test : not run - wire PA4 to the probe, hold RUN ~2 s\r\n");
   } else {
-    uart_printf("loop test : %lu/%u waveforms PASS (last %lu counts p-p)\r\n",
+    uart_printf("loop test : %lu/%u waveforms PASS%s (last %lu counts p-p)\r\n",
                 (unsigned long)popcount_bits(loop_pass, TEST_LOOP_COUNT),
-                (unsigned)TEST_LOOP_COUNT, (unsigned long)loop_pp);
+                (unsigned)TEST_LOOP_COUNT, loop_cancelled ? ", cancelled" : "",
+                (unsigned long)loop_pp);
     for (uint32_t i = 0; i < TEST_LOOP_COUNT; i++) {
       if ((loop_done & (1u << i)) == 0u) {
         continue;
@@ -1130,7 +1336,8 @@ void app_test_draw(const ui_state_t *ui)
   }
 
   /* ---------------- generator loop test ---------------- */
-  /* Replaces the old live-state block, which duplicated the status page. */
+  /* One summary line only: the per-waveform checklist lives on the loop-test
+   * progress page (and in `test report`), it does not belong on this page. */
   const uint32_t loop_done = t->loop.done_mask;
   const uint32_t loop_pass = t->loop.pass_mask;
   const uint32_t loop_ok = popcount_bits(loop_pass, TEST_LOOP_COUNT);
@@ -1140,6 +1347,9 @@ void app_test_draw(const ui_state_t *ui)
     gui_text(68, 146, "running...", accent, bg, 1);
   } else if (loop_done == 0u) {
     gui_text(68, 146, "wire PA4, hold RUN ~2 s", label, bg, 1);
+  } else if (t->loop.cancelled) {
+    gui_printf(68, 146, bad, bg, 1, "cancelled %lu/%u",
+               (unsigned long)loop_ok, (unsigned)TEST_LOOP_COUNT);
   } else if (loop_ok == TEST_LOOP_COUNT) {
     gui_printf(68, 146, good, bg, 1, "PASS %lu/%u",
                (unsigned long)loop_ok, (unsigned)TEST_LOOP_COUNT);
@@ -1150,18 +1360,7 @@ void app_test_draw(const ui_state_t *ui)
   if (loop_done != 0u) {
     gui_printf(250, 146, label, bg, 1, "%lu p-p", (unsigned long)t->loop.pp);
   }
-
-  for (uint32_t i = 0; i < TEST_LOOP_COUNT; i++) {
-    const int x = 8 + (int)(i / 4u) * 160;
-    const int y = 160 + (int)(i % 4u) * 12;
-    const int done = (loop_done & (1u << i)) != 0u;
-    const int pass = (loop_pass & (1u << i)) != 0u;
-
-    gui_text(x, y, s_loop_cases[i].name,
-             done ? (pass ? good : bad) : dim, bg, 1);
-    gui_text(x + 58, y, done ? (pass ? "ok" : "no") : "--",
-             done ? (pass ? good : bad) : dim, bg, 1);
-  }
+  gui_text(8, 164, "per-waveform details: test report", dim, bg, 1);
 
   /* ---------------- footer ---------------- */
   gui_fill_rect(0, 208, 320, 32, 0x001F);
@@ -1171,4 +1370,92 @@ void app_test_draw(const ui_state_t *ui)
              (unsigned long)ui->frames);
   gui_printf(232, 224, value, 0x001F, 1, "%lu presses",
              (unsigned long)t->press_count);
+}
+
+/* ------------------------------------------------------------------ */
+/* Loop-test progress page (gui task only)                            */
+/* ------------------------------------------------------------------ */
+/* Shown from the moment the run starts until OK closes it, which is the whole
+ * point: the console task is inside test_loop_run() while the eight captures
+ * happen, so the test page cannot show progress - this page is refreshed after
+ * every case by the run itself.  It keeps the count that matters afterwards
+ * ("X/8 passed") and the per-waveform verdicts, and it names the failing check
+ * so a broken case is identifiable without the console.  The header (title,
+ * boot counter, USB) is drawn by the gui task before this. */
+void app_test_draw_run(const ui_state_t *ui)
+{
+  const uint16_t bg = 0x0000;
+  const uint16_t label = 0x8410;
+  const uint16_t value = 0xFFFF;
+  const uint16_t accent = 0xFFE0;
+  const uint16_t good = 0x07E0;
+  const uint16_t bad = 0xF800;
+  const uint16_t dim = 0x4208;
+
+  const test_loop_t *loop = &ui->test.loop;
+  const uint32_t done = loop->done_mask;
+  const uint32_t pass = loop->pass_mask;
+  const uint32_t ok = popcount_bits(pass, TEST_LOOP_COUNT);
+  const uint32_t measured = popcount_bits(done, TEST_LOOP_COUNT);
+  const int running = loop->running;
+  const uint32_t current = measured;
+
+  /* ---------------- title and the pass count ---------------- */
+  gui_text(8, 28, "Loop test", label, bg, 1);
+  gui_printf(80, 28, (!running && ok == TEST_LOOP_COUNT) ? good : value, bg, 1,
+             "%lu/%u passed", (unsigned long)ok, (unsigned)TEST_LOOP_COUNT);
+  if (measured != 0u) {
+    gui_printf(232, 28, label, bg, 1, "last %lu p-p", (unsigned long)loop->pp);
+  }
+
+  /* ---------------- state line ---------------- */
+  if (running && current < TEST_LOOP_COUNT) {
+    gui_printf(8, 42, accent, bg, 1, "running %s (%lu/%u)...",
+               s_loop_cases[current].name, (unsigned long)(current + 1u),
+               (unsigned)TEST_LOOP_COUNT);
+  } else if (running) {
+    gui_text(8, 42, "finishing...", accent, bg, 1);
+  } else if (loop->cancelled) {
+    gui_printf(8, 42, bad, bg, 1, "cancelled after %lu/%u",
+               (unsigned long)measured, (unsigned)TEST_LOOP_COUNT);
+  } else if (loop->error != 0) {
+    gui_printf(8, 42, bad, bg, 1, "capture failed (rc=%d)", loop->error);
+  } else if (ok == TEST_LOOP_COUNT) {
+    gui_text(8, 42, "all waveforms PASS", good, bg, 1);
+  } else {
+    gui_printf(8, 42, bad, bg, 1, "%lu waveform(s) out of window",
+               (unsigned long)(measured - ok));
+  }
+
+  gui_text(8, 56, "generator PA4 -> probe input, 1 kHz, 2900 mVpp", dim, bg, 1);
+
+  /* ---------------- one row per waveform ---------------- */
+  for (uint32_t i = 0; i < TEST_LOOP_COUNT; i++) {
+    const int y = 72 + (int)i * 15;
+    const int is_done = (done & (1u << i)) != 0u;
+    const int is_pass = (pass & (1u << i)) != 0u;
+    const int is_now = running && !is_done && (i == current);
+    const uint16_t fg =
+        is_done ? (is_pass ? good : bad) : (is_now ? accent : dim);
+
+    gui_text(20, y, s_loop_cases[i].name, fg, bg, 1);
+    gui_text(108, y, is_done ? (is_pass ? "ok" : "no")
+                             : (is_now ? "..." : "--"),
+             fg, bg, 1);
+    if (is_done && !is_pass) {
+      gui_text(140, y, loop_check_name(loop->why[i]), bad, bg, 1);
+    }
+  }
+
+  /* ---------------- footer ---------------- */
+  gui_fill_rect(0, 208, 320, 32, 0x001F);
+  if (running) {
+    gui_text(8, 213, "OK = cancel the run", accent, 0x001F, 1);
+    gui_text(8, 224, "the generator/probe are restored afterwards", 0xC618,
+             0x001F, 1);
+  } else {
+    gui_text(8, 213, "OK = back to the test page", value, 0x001F, 1);
+    gui_text(8, 224, "hold RUN ~2 s = run the loop test again", 0xC618, 0x001F,
+             1);
+  }
 }

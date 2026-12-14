@@ -74,6 +74,11 @@ typedef struct {
  * GUI can draw a snapshot under the ui lock. */
 #define APP_SCREEN_STATUS 0u
 #define APP_SCREEN_TEST   1u
+/* Separate page for the generator loop test: it shows per-case progress while
+ * the console task is busy inside the run, then "X/Y passed" and an OK prompt.
+ * OK on that page returns to the page the test was started from; a 2 s OK hold
+ * cancels a run that is still going.  See app_test.c. */
+#define APP_SCREEN_TEST_RUN 2u
 
 #define TEST_KEY_MASK (0x03FCu) /* bits 2..9 = RUN..LEFT (PWR excluded) */
 
@@ -102,6 +107,9 @@ typedef struct {
    * by app_test.c (amplitude, duty, crossings, period, ...).  Only used to
    * explain a FAIL in `test report`; the GUI shows ok/no. */
   uint8_t why[TEST_LOOP_COUNT];
+  /* Progress page (APP_SCREEN_TEST_RUN) state. */
+  uint8_t cancelled;     /* the run was cancelled with a 2 s OK hold */
+  uint8_t return_screen; /* page to go back to when the page is dismissed */
 } test_loop_t;
 
 /* Test-page state.  The calibration *results* are not here: they live in the
@@ -119,6 +127,11 @@ typedef struct {
   uint32_t cal_ms;     /* millis() of the last calibration step */
 
   test_loop_t loop;    /* generator -> probe loop test (RUN) */
+  /* millis() until which an OK HOLD is ignored.  Dismissing the loop-test
+   * page arms this: the OK press that closed the page is still down, and the
+   * buttons task would post its HOLD two seconds later - on the test page
+   * that HOLD means "run the probe calibration". */
+  uint32_t ignore_ok_hold_until;
 } test_state_t;
 
 typedef struct {
@@ -127,7 +140,8 @@ typedef struct {
   uint32_t flash_mid;
   int last_key;
   int dma_ok;
-  uint8_t screen;      /* APP_SCREEN_STATUS or APP_SCREEN_TEST */
+  uint8_t screen;      /* APP_SCREEN_STATUS, APP_SCREEN_TEST or
+                        * APP_SCREEN_TEST_RUN */
   uint32_t frames;     /* GUI redraws since boot (test screen counter) */
   scope_view_t scope;
   /* Snapshot of the board-level calibration, refreshed by the gui task at the
@@ -192,8 +206,9 @@ void app_scope_print_csv(void);
 /* Interactive test screen (`test` console command). */
 void app_test_enter(void);              /* show the test page */
 void app_test_exit(void);               /* back to the status page */
-int app_test_active(void);              /* 1 while the test page is shown */
-int app_test_key(int key);              /* press: button coverage only */
+int app_test_active(void);              /* 1 on the test/loop-test pages */
+int app_test_key(int key);              /* press: coverage + OK leaves the
+                                         * loop-test page when it is done */
 int app_test_hold(int key);             /* held RUN/OK: run its test */
 int app_test_key_inject(int key);       /* console injection: act at once */
 void app_test_reset(void);              /* clear buttons + calibration */
@@ -202,6 +217,7 @@ void app_test_set_ref(uint32_t mv);     /* set/read the reference voltage */
 uint32_t app_test_ref_mv(void);
 void app_test_report(void);             /* print results on the console */
 void app_test_draw(const ui_state_t *ui); /* only the gui task calls this */
+void app_test_draw_run(const ui_state_t *ui); /* loop-test progress page */
 
 void app_debug_report(void);   /* `tasks` console command */
 

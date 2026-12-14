@@ -202,8 +202,8 @@ Pages and shared UI state (`src/page/`, headers next to their sources):
 - `src/page/dso510_rtos.h` — task layout, `ui_state_t`, page APIs
 - `src/page/app_debug.c` — console/scope/buttons/house/siggen/GUI tasks, the
   button event queue, `ui_state_t`, status page
-- `src/page/app_test.c` — interactive test page: button coverage + probe
-  calibration
+- `src/page/app_test.c` — interactive test page: button coverage, probe
+  calibration, generator loop test + its progress page (`APP_SCREEN_TEST_RUN`)
 
 Entry point, kernel glue and console transport (`src/`):
 
@@ -441,10 +441,36 @@ Loop test         Wire the generator output (PA4) into the probe input and
                   sawtooth.  Crossings use a Schmitt band, so noise does not
                   invent extra ones.  A failure names the check that broke
                   (`sine FAIL (crossings out of window)`) in the console line
-                  and in `test report`.  The checklist shows ok/no per
-                  waveform plus "N p-p" of the last capture.  The test parks
-                  and restores the probe calibration, the front-end range and
-                  the generator settings.
+                  and in `test report`.  On the test page itself the loop
+                  test is a single summary line (`Loop test PASS 8/8`, `FAIL
+                  n/8` or `cancelled n/8`, plus "N p-p" of the last capture);
+                  the per-waveform checklist lives on the loop-test page and
+                  in `test report`.  The test parks and restores the probe
+                  calibration, the front-end range and the generator settings.
+Loop test page    Starting the loop test switches the LCD to a page of its
+                  own (header still `DSO-510 TEST`): one row per waveform with
+                  `ok` / `no` / `...`, the failing check named next to a red
+                  row, the running case highlighted, and the count that
+                  matters afterwards - **"X/8 passed"** - in the title line.
+                  The console task is inside the run, so this page is the only
+                  thing that shows progress; the run redraws it after every
+                  case.  When it ends the page stays until **OK is pressed**,
+                  which returns to the test page (its checklist keeps the same
+                  results).  **Pressing OK while it runs cancels** the run:
+                  the cases already measured keep their verdicts and the
+                  generator, front-end range and probe calibration are restored
+                  exactly as after a complete run (console: `loop test
+                  cancelled, N/8 waveforms measured`), after which the page
+                  returns to the test page by itself - a cancel is an abort and
+                  does not park you on a results page.  A press is enough
+                  because a complete run is shorter than the 2 s `KEY_HOLD_MS`
+                  (eight cases of `LOOP_SETTLE_MS` plus one capture each, about
+                  a second), so a 2 s hold could only ever arrive after the last
+                  case; the buttons task's HOLD event cancels as well, which is
+                  what stops a run that drags (missing probe, capture
+                  timeouts).  The OK press that closes the page cannot fall
+                  through to the probe calibration: a HOLD that belongs to it
+                  is swallowed for 2.5 s.
 ```
 
 Console side of the same page:
@@ -455,9 +481,13 @@ test exit            back to the status page
 test reset           clear button coverage and the calibration results
 test cal             re-arm the wizard ("hook the probe to CAL")
 test report          print the button, loop-test and calibration results
+                     (also from the loop-test page: `screen : loop test
+                     (progress)`, `cancelled` shown when a run was aborted)
 test ref [mVpp]      amplitude of the CAL signal (default 3000 mVpp); a done
                      calibration is invalidated when it changes
-test key <n>         inject a button press (2..9) through the test-page path
+test key <n>         inject a button press (2..9) through the test-page path;
+                     `test key 2` starts the loop test (and its progress
+                     page), `test key 8` closes that page again
                      (scripted testing, no hands required).  An injected
                      RUN/OK has no pin to hold, so it acts as a completed
                      hold and starts the test immediately.
