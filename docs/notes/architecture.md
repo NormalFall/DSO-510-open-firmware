@@ -162,6 +162,11 @@ after a short delay.
 - Sends display updates through `queue_display_events` (message IDs seen include 2, 4, 10).
 - Calls acquisition/trigger helpers around `0x08015d08`, `0x08018310`, `0x08018678`,
   `0x0801ad00`, `0x0801a95c`, etc.
+- Runs the trigger.  In trigger mode (`0x200000ec == 2`) it either scans the DMA
+  buffer in software for the level crossing and retimes TMR12 (timebases >= 4) or
+  relies on the `EXINT0`/TMR12 hardware path (< 4).  The settings map, the
+  decompiled handler and the fact that `EXINT0` is never armed are in
+  [`trigger.md`](trigger.md).
 
 ## Active IRQs (AT32F403A names)
 

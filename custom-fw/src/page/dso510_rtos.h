@@ -115,6 +115,26 @@ typedef struct {
 /* Test-page state.  The calibration *results* are not here: they live in the
  * board-level module (src/dso510/cal.h) and are applied by the capture
  * pipeline.  This struct only tracks the page's own state machine. */
+
+/* Trigger test (DOWN on the test page).  The generator drives the probe input
+ * with a known square wave and the capture is pushed through the same trigger
+ * detection the scope task uses (`dso510_scope_find_trigger()`), so the DAC is
+ * literally the trigger source: the detector has to find the rising edge, the
+ * next one exactly one period later, the falling edge one high-time later, and
+ * nothing at all when the level sits outside the waveform. */
+typedef struct {
+  int ran;        /* a measurement is available */
+  int pass;       /* every check inside its window */
+  int error;      /* last app_scope_capture() error, 0 = ok */
+  uint32_t rise;  /* first rising crossing (sample index) */
+  uint32_t fall;  /* falling crossing that follows it */
+  uint32_t period;/* samples between the first two rising crossings */
+  uint32_t high;  /* samples above the level between rise and fall */
+  int32_t level;  /* trigger level used (raw counts, mid of the capture) */
+  int32_t pp;     /* peak-to-peak of the capture */
+  uint8_t why;    /* failing check id, defined by app_test.c */
+} test_trigger_t;
+
 typedef struct {
   uint32_t pressed_mask; /* keys pressed at least once since reset */
   uint32_t press_count;
@@ -127,6 +147,7 @@ typedef struct {
   uint32_t cal_ms;     /* millis() of the last calibration step */
 
   test_loop_t loop;    /* generator -> probe loop test (RUN) */
+  test_trigger_t trig; /* generator -> probe trigger test (DOWN) */
   /* millis() until which an OK HOLD is ignored.  Dismissing the loop-test
    * page arms this: the OK press that closed the page is still down, and the
    * buttons task would post its HOLD two seconds later - on the test page
@@ -209,10 +230,11 @@ void app_test_exit(void);               /* back to the status page */
 int app_test_active(void);              /* 1 on the test/loop-test pages */
 int app_test_key(int key);              /* press: coverage + OK leaves the
                                          * loop-test page when it is done */
-int app_test_hold(int key);             /* held RUN/OK: run its test */
+int app_test_hold(int key);             /* held RUN/OK/DOWN: run its test */
 int app_test_key_inject(int key);       /* console injection: act at once */
 void app_test_reset(void);              /* clear buttons + calibration */
 void app_test_start_cal(void);          /* (re)arm the calibration wizard */
+void app_test_trigger_run(void);        /* DAC -> probe trigger test */
 void app_test_set_ref(uint32_t mv);     /* set/read the reference voltage */
 uint32_t app_test_ref_mv(void);
 void app_test_report(void);             /* print results on the console */

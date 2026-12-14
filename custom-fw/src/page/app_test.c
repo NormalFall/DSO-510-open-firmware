@@ -255,6 +255,10 @@ void app_test_reset(void)
   ui->test.loop.pp = 0u;
   ui->test.loop.cancelled = 0;
   ui->test.loop.return_screen = APP_SCREEN_TEST;
+  ui->test.trig.ran = 0;
+  ui->test.trig.pass = 0;
+  ui->test.trig.error = 0;
+  ui->test.trig.why = 0; /* TRIG_OK, defined with the trigger test */
   ui->test.ignore_ok_hold_until = 0u;
   /* The cleared results belong on the test page, not on the run page. */
   ui->screen = APP_SCREEN_TEST;
@@ -956,6 +960,248 @@ static void test_loop_run(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Trigger test (DOWN): the DAC is the trigger source                 */
+/* ------------------------------------------------------------------ */
+/* The generator drives the probe input with a square wave whose edges are
+ * known (1 kHz, 20 % high, so one period is 100 samples at the 100 kHz
+ * capture rate and the high time is ~20 of them).  The capture is analysed
+ * with the same `dso510_scope_find_trigger()` the scope task uses, and the
+ * trigger has to come back with the edge where the DAC put it:
+ *
+ *   - a rising crossing is found at all, and once more exactly one period later;
+ *   - the falling crossing that follows the first rise is one high time later;
+ *   - a level above the top / below the bottom of the waveform finds nothing,
+ *     i.e. the level is really used and not just "first sample".
+ *
+ * The mid level is recomputed from the capture (the front end is AC coupled, so
+ * the DAC's 0 V sits at the bias, not at a fixed count), which is also what the
+ * scope task ends up with once the probe is calibrated (0 mV).
+ *
+ * Windows are samples at 100 kHz; they are wide enough for the edge
+ * quantisation and the AC-coupled baseline drift, and `period` is the only
+ * timing check - it is what makes a retuned generator fail.
+ *
+ * The trigger *index* itself is deliberately not checked for repeatability:
+ * like the stock firmware, our capture is free-running (TMR4 -> DMA1 C7 over a
+ * fixed 512-sample window), so the record starts wherever the arming lands and
+ * the crossing sits at a different sample in every capture.  Making the record
+ * start on the trigger is the TMR12/EXINT0 work described in
+ * docs/notes/trigger.md, not a property of the detector. */
+#define TEST_TRIG_DUTY 20u  /* percent high, so rise->fall is ~period/5 */
+
+enum {
+  TRIG_OK = 0,
+  TRIG_BAD_CAPTURE,
+  TRIG_BAD_RISE,
+  TRIG_BAD_FALL,
+  TRIG_BAD_PERIOD,
+  TRIG_BAD_HIGH,
+  TRIG_BAD_LEVEL,
+  TRIG_WHY_COUNT
+};
+
+static const char *const s_trig_why[TRIG_WHY_COUNT] = {
+    "pass",   "capture", "no rising edge", "no falling edge",
+    "period", "high time", "level"};
+
+static const char *trig_why_name(int id)
+{
+  if (id < 0 || id >= (int)TRIG_WHY_COUNT) {
+    return "?";
+  }
+  return s_trig_why[id];
+}
+
+/* Next crossing of `level` strictly after `from`, -1 if there is none. */
+static int32_t trig_next_edge(const int16_t *buf, uint32_t count, int32_t from,
+                              int32_t level, int rising)
+{
+  for (uint32_t i = (uint32_t)(from + 1); i < count && i > 0u; i++) {
+    if (rising) {
+      if (buf[i - 1u] < level && buf[i] >= level) {
+        return (int32_t)i;
+      }
+    } else {
+      if (buf[i - 1u] > level && buf[i] <= level) {
+        return (int32_t)i;
+      }
+    }
+  }
+  return -1;
+}
+
+/* One capture analysed with the scope's trigger detector.  Returns an
+ * app_scope_capture() error or 0; `why` is TRIG_OK when every window held. */
+typedef struct {
+  int32_t rise;
+  int32_t fall;
+  int32_t period;
+  int32_t high;
+  int32_t level;
+  int32_t pp;
+  int why;
+} trig_stats_t;
+
+static int trig_measure(trig_stats_t *st)
+{
+  st->rise = 0;
+  st->fall = 0;
+  st->period = 0;
+  st->high = 0;
+  st->level = 0;
+  st->pp = 0;
+  st->why = TRIG_OK;
+
+  int rc = app_scope_capture(TEST_SAMPLES, TEST_RATE, TEST_TIMEOUT_MS);
+  if (rc != 0) {
+    st->why = TRIG_BAD_CAPTURE;
+    return rc;
+  }
+
+  /* Analyse under the ui lock, like loop_measure(): no 1 KiB copy. */
+  ui_state_t *u = app_ui_lock();
+  const scope_view_t *v = &u->scope;
+  if (!v->valid || v->count < 8u) {
+    st->why = TRIG_BAD_CAPTURE;
+    app_ui_unlock();
+    return 0;
+  }
+
+  int16_t lo = v->data[0];
+  int16_t hi = v->data[0];
+  for (uint32_t i = 1u; i < v->count; i++) {
+    if (v->data[i] < lo) lo = v->data[i];
+    if (v->data[i] > hi) hi = v->data[i];
+  }
+  st->pp = (int32_t)hi - (int32_t)lo;
+  /* Mid of the capture: the front end is AC coupled, so the DAC's 0 V sits at
+   * the bias and the level has to be derived from the waveform. */
+  st->level = ((int32_t)hi + (int32_t)lo) / 2;
+
+  st->rise = (int32_t)dso510_scope_find_trigger(v->data, v->count,
+                                               (int16_t)st->level,
+                                               DSO510_TRIG_RISING);
+  if (st->rise == 0) {
+    st->why = TRIG_BAD_RISE;
+    app_ui_unlock();
+    return 0;
+  }
+
+  st->fall = trig_next_edge(v->data, v->count, st->rise, st->level, 0);
+  int32_t rise2 = trig_next_edge(v->data, v->count, st->rise, st->level, 1);
+  if (st->fall < 0) {
+    st->why = TRIG_BAD_FALL;
+    app_ui_unlock();
+    return 0;
+  }
+
+  st->high = st->fall - st->rise;
+  st->period = (rise2 < 0) ? 0 : (rise2 - st->rise);
+
+  if (st->period < 95 || st->period > 105) {
+    st->why = TRIG_BAD_PERIOD; /* 1 kHz at 100 kHz = 100 samples */
+  } else if (st->high < 10 || st->high > 30) {
+    st->why = TRIG_BAD_HIGH; /* 20 % of the period */
+  } else {
+    /* The level has to matter: nothing above the top, nothing below the
+     * bottom.  Without this a detector that ignores `level` would still pass
+     * every check above. */
+    int32_t ghost = (int32_t)dso510_scope_find_trigger(
+        v->data, v->count, (int16_t)(hi + 8), DSO510_TRIG_RISING);
+    ghost += (int32_t)dso510_scope_find_trigger(
+        v->data, v->count, (int16_t)(lo - 8), DSO510_TRIG_FALLING);
+    if (ghost != 0) {
+      st->why = TRIG_BAD_LEVEL;
+    }
+  }
+
+  app_ui_unlock();
+  return 0;
+}
+
+void app_test_trigger_run(void)
+{
+  ui_state_t *ui = app_ui_lock();
+  ui->test.trig.ran = 0;
+  ui->test.trig.pass = 0;
+  ui->test.trig.error = 0;
+  ui->test.trig.why = TRIG_OK;
+  app_ui_unlock();
+  app_ui_refresh();
+
+  uart_puts("test: trigger test, generator output wired into the probe "
+            "input\r\n");
+
+  /* Raw counts for the checks: park the calibration (restored below) and
+   * remember the front end and generator so the page is left as we found it. */
+  dso510_cal_t cal_prev;
+  dso510_cal_get(&cal_prev);
+  dso510_cal_clear();
+
+  int range_prev = frontend_range();
+  siggen_state_t gen_prev;
+  siggen_snapshot(&gen_prev);
+
+  frontend_set_range(1);
+  siggen_set_wave(SIGGEN_SQUARE);
+  siggen_set_frequency(1000u);
+  siggen_set_amplitude(2900u);
+  siggen_set_duty(TEST_TRIG_DUTY);
+  siggen_start();
+  delay_ms(LOOP_SETTLE_MS);
+
+  trig_stats_t a;
+  int rc = trig_measure(&a);
+  int why = a.why;
+
+  /* Back to how the page was found. */
+  frontend_set_range(range_prev);
+  siggen_set_wave(gen_prev.wave);
+  siggen_set_frequency(gen_prev.hz);
+  siggen_set_amplitude(gen_prev.mv);
+  siggen_set_duty(gen_prev.duty);
+  if (gen_prev.running) {
+    siggen_start();
+  } else {
+    siggen_stop();
+  }
+  if (cal_prev.valid) {
+    dso510_cal_set(&cal_prev);
+  }
+
+  const int pass = (rc == 0 && why == TRIG_OK);
+
+  ui = app_ui_lock();
+  ui->test.trig.ran = 1;
+  ui->test.trig.pass = pass;
+  ui->test.trig.error = rc;
+  ui->test.trig.rise = (uint32_t)(a.rise < 0 ? 0 : a.rise);
+  ui->test.trig.fall = (uint32_t)(a.fall < 0 ? 0 : a.fall);
+  ui->test.trig.period = (uint32_t)(a.period < 0 ? 0 : a.period);
+  ui->test.trig.high = (uint32_t)(a.high < 0 ? 0 : a.high);
+  ui->test.trig.level = a.level;
+  ui->test.trig.pp = (a.pp < 0 ? 0 : a.pp);
+  ui->test.trig.why = (uint8_t)why;
+  app_ui_unlock();
+
+  if (rc != 0) {
+    uart_printf("test: trigger capture failed (rc=%d)\r\n", rc);
+  } else {
+    uart_printf("test: trigger square 1 kHz 20%%: rise=%ld fall=%ld "
+                "period=%ld high=%ld level=%ld swing=%ld %s",
+                (long)a.rise, (long)a.fall, (long)a.period, (long)a.high,
+                (long)a.level, (long)a.pp, pass ? "PASS" : "FAIL");
+    if (!pass) {
+      uart_printf(" -> %s out of window", trig_why_name(why));
+    }
+    uart_puts("\r\n");
+  }
+
+  test_refresh_view();
+  app_ui_refresh();
+}
+
+/* ------------------------------------------------------------------ */
 /* Key handling (called by the console task from the event queue)     */
 /* ------------------------------------------------------------------ */
 /* What a completed HOLD of `key` would do: 1 = probe calibration, 2 = loop
@@ -970,6 +1216,11 @@ static int test_key_action(int key)
     /* RUN wires the generator to the probe input and checks every waveform. */
     if (ui->test.cal_state != TEST_CAL_RUN && !ui->test.loop.running) {
       action = 2;
+    }
+  } else if (key == KEY_DOWN) {
+    /* DOWN feeds the DAC square wave through the trigger detector. */
+    if (ui->test.cal_state != TEST_CAL_RUN && !ui->test.loop.running) {
+      action = 3;
     }
   } else if (key == KEY_OK) {
     switch (ui->test.cal_state) {
@@ -993,6 +1244,8 @@ static void test_key_execute(int action)
     test_cal_run();
   } else if (action == 2) {
     test_loop_run();
+  } else if (action == 3) {
+    app_test_trigger_run();
   }
 }
 
@@ -1063,7 +1316,8 @@ int app_test_hold(int key)
   }
 
   uart_printf("\r\nHOLD %s -> %s\r\n> ", key_name(key),
-              action == 1 ? "probe calibration" : "loop test");
+              action == 1 ? "probe calibration"
+                          : action == 2 ? "loop test" : "trigger test");
   test_key_execute(action);
   return 1;
 }
@@ -1133,6 +1387,7 @@ void app_test_report(void)
   for (uint32_t i = 0; i < TEST_LOOP_COUNT; i++) {
     loop_why[i] = ui->test.loop.why[i];
   }
+  test_trigger_t trig = ui->test.trig;
   app_ui_unlock();
 
   uart_printf("test page : %s\r\n", active ? "active" : "not active");
@@ -1175,6 +1430,23 @@ void app_test_report(void)
                     s_loop_cases[i].name, loop_check_name(loop_why[i]));
       }
     }
+  }
+
+  if (!trig.ran) {
+    uart_puts("trigger   : not run - wire PA4 to the probe, hold DOWN ~2 s\r\n");
+  } else if (trig.error != 0) {
+    uart_printf("trigger   : FAIL, capture rc=%d\r\n", trig.error);
+  } else {
+    uart_printf("trigger   : %s  rise=%lu fall=%lu period=%lu high=%lu "
+                "level=%ld swing=%ld\r\n",
+                trig.pass ? "PASS" : "FAIL", (unsigned long)trig.rise,
+                (unsigned long)trig.fall, (unsigned long)trig.period,
+                (unsigned long)trig.high, (long)trig.level, (long)trig.pp);
+    if (!trig.pass) {
+      uart_printf("            (%s out of window)\r\n",
+                  trig_why_name(trig.why));
+    }
+    uart_puts("            (DAC square 1 kHz 20 %, rising edge at `rise`)\r\n");
   }
 
   switch (cal) {
@@ -1360,11 +1632,39 @@ void app_test_draw(const ui_state_t *ui)
   if (loop_done != 0u) {
     gui_printf(250, 146, label, bg, 1, "%lu p-p", (unsigned long)t->loop.pp);
   }
-  gui_text(8, 164, "per-waveform details: test report", dim, bg, 1);
+  gui_text(8, 158, "per-waveform details: test report", dim, bg, 1);
+
+  /* ---------------- trigger test (DOWN) ---------------- */
+  /* The space under the loop-test summary: the DAC drives the probe and the
+   * capture goes through the scope's trigger detector. */
+  gui_text(8, 172, "Trigger test", label, bg, 1);
+  if (t->trig.error != 0) {
+    gui_printf(86, 172, bad, bg, 1, "FAIL (capture rc=%d)", t->trig.error);
+  } else if (!t->trig.ran) {
+    gui_text(86, 172, "hold DOWN ~2 s (DAC -> probe)", dim, bg, 1);
+  } else if (t->trig.pass) {
+    gui_text(86, 172, "PASS", good, bg, 1);
+  } else {
+    gui_printf(86, 172, bad, bg, 1, "FAIL (%s)", trig_why_name(t->trig.why));
+  }
+
+  if (t->trig.ran) {
+    gui_printf(8, 184, value, bg, 1,
+               "rise %lu  fall %lu  period %lu  high %lu", 
+               (unsigned long)t->trig.rise, (unsigned long)t->trig.fall,
+               (unsigned long)t->trig.period, (unsigned long)t->trig.high);
+    gui_printf(8, 196, label, bg, 1, "level %ld counts, swing %ld p-p",
+               (long)t->trig.level, (long)t->trig.pp);
+  } else {
+    gui_text(8, 184, "DAC square 1 kHz: the trigger must find the rising",
+             dim, bg, 1);
+    gui_text(8, 196, "edge, one period later the next one, then the fall.",
+             dim, bg, 1);
+  }
 
   /* ---------------- footer ---------------- */
   gui_fill_rect(0, 208, 320, 32, 0x001F);
-  gui_text(8, 213, "hold 2s: RUN=loop OK=cal", value, 0x001F, 1);
+  gui_text(8, 213, "hold 2s: RUN=loop DOWN=trig OK=cal", value, 0x001F, 1);
   gui_text(8, 224, "MODE+OK or 'test exit' = leave", 0xC618, 0x001F, 1);
   gui_printf(232, 213, accent, 0x001F, 1, "%lu frames",
              (unsigned long)ui->frames);

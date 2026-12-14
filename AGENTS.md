@@ -72,6 +72,13 @@ Behavioural statements only - no sizes, no hashes:
   (70 counts for the same setting), so keep `D1OBDIS` set.  Amplitudes below
   ~1 Vpp disappear under the front end's ~40 counts p-p noise floor on the
   more attenuated ranges, so probe calibration should stay at range 1/5.
+- The test page's **trigger test (DOWN)** passes on that wiring: with the
+  generator programmed to a 1 kHz / 20 % square it finds the rising edge, the
+  next rising crossing exactly one period (100 samples) later, the falling edge
+  one high time (~20 samples) later, and nothing when the level is pushed above
+  the top or below the bottom of the waveform.  The trigger *index* moves from
+  capture to capture (43, 99, ...) because the capture is free-running - the
+  shape checks are the invariants, not the position.
 - The test page's **loop test (RUN)** passes 8/8 on that wiring, repeatedly
   (14 runs back to back in the tightened form) and survives the AC-coupled
   baseline drift between cases.  Each waveform is checked against its own
@@ -270,11 +277,11 @@ test pages, so a chord on the loop-test progress page leaves to the status
   still work).  `test key <n>` cannot hold a physical pin, so
   `app_test_key_inject()` behaves like a completed hold and starts the test
   immediately - that is what keeps `test key 2` scriptable.
-- The test page has three sections: button coverage, the probe calibration
-  (OK) and the generator **loop test** (RUN) - the last one is a single
-  summary line (`Loop test PASS/FAIL/cancelled N/8` + p-p); the per-waveform
-  checklist belongs to the loop-test page and to `test report`, not to this
-  page.  The loop test drives
+- The test page has four sections: button coverage, the probe calibration
+  (OK), the generator **loop test** (RUN) and the **trigger test** (DOWN) -
+  the loop test is a single summary line (`Loop test PASS/FAIL/cancelled N/8`
+  + p-p); its per-waveform checklist belongs to the loop-test page and to
+  `test report`, not to this page.  The loop test drives
   `siggen_*` for the eight waveforms, captures each one through
   `app_scope_capture()` and checks integer shape statistics against the
   per-waveform window table `s_loop_cases` (see the loopback bullet above).
@@ -307,6 +314,19 @@ test pages, so a chord on the loop-test progress page leaves to the status
   partial verdicts survive in `ui_state_t.test.loop` for `test report`.  Do not
   turn the cancel back into a hold requirement: at 2 s it can never complete
   inside a healthy run.
+- The **trigger test** (`app_test_trigger_run()`, HOLD DOWN or `test trig`)
+  is the DAC-as-trigger-source check: it saves/restores the generator, the
+  front-end range and the probe calibration, programs a 1 kHz / 20 % square
+  (`TEST_TRIG_DUTY`), captures once and runs the capture through
+  `dso510_scope_find_trigger()` plus `trig_next_edge()` with the *mid of the
+  capture* as level (the front end is AC coupled, so there is no fixed 0 V
+  count).  It checks edge, next-period, high time, and that a level above the
+  top / below the bottom finds nothing (`TRIG_BAD_*`, reported by
+  `test report`).  Do **not** add a "the trigger index is stable" check: the
+  capture is free-running (TMR4 -> DMA1 C7 over a fixed 512-sample window), so
+  the crossing lands at a different sample in every record - the stock
+  firmware's TMR12/EXINT0 path that would align it is described in
+  `docs/notes/trigger.md`.
 - `shot` holds the ui mutex for the duration of the 153600-byte dump (that is
   what keeps the framebuffer consistent) and writes the payload with
   `usb_serial_putc()` only - never through `uart_putc()`, which would block on

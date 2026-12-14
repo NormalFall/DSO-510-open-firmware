@@ -124,7 +124,9 @@ Hardware confirmed/derived from the image and community teardown:
 
 - **MCU:** AT32F403AVGT7 (Cortex-M4F), 240 MHz clock tree.
 - **External ADC:** 3PA1030-class parallel ADC, read through **PB0–PB7**; PB8 is the
-  sample clock (`TMR4_CH3`) and PA0 is the trigger input (`EXINT0`).
+  sample clock (`TMR4_CH3`) and PA0 is the trigger input (`EXINT0`).  The stock
+  firmware has a full `EXINT0` trigger handler and TMR12 holdoff logic, but never
+  enables the line - see [`notes/trigger.md`](notes/trigger.md).
 - **SPI flash:** W25Q64 (8 MiB) on **SPI3** (PC10/11/12, CS = PD12). The app implements
   the standard NOR commands (`0x03`, `0x02`, `0x20`, `0x05`, `0x90`).
 - **LCD:** 2.8" 320x240, 16 bpp, ST7789-class 8080 bus through **XMC bank1**:

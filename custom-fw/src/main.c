@@ -79,6 +79,7 @@ static void print_help(void)
   uart_puts("  test reset  clear the button coverage and calibration results\r\n");
   uart_puts("  test cal    restart the probe calibration wizard\r\n");
   uart_puts("  test report print the test screen results\r\n");
+  uart_puts("  test trig   DAC -> probe trigger test (also: hold DOWN)\r\n");
   uart_puts("  test ref [mVpp]  CAL signal amplitude, default 3000 mVpp\r\n");
   uart_puts("  test key <n>  inject a press (2..9; PWR powers the device off)\r\n");
   uart_puts("              the loop test (RUN) has a progress page; OK returns\r\n");
@@ -294,6 +295,12 @@ static void cmd_test(const char *args)
     } else {
       uart_puts("test: the test screen is not active\r\n");
     }
+  } else if (strcmp(p, "trig") == 0) {
+    if (!app_test_active()) {
+      app_test_enter();
+    }
+    uart_puts("test: trigger test (DAC square -> probe -> trigger)\r\n");
+    app_test_trigger_run();
   } else if (strcmp(p, "reset") == 0) {
     app_test_reset();
   } else if (strcmp(p, "cal") == 0) {

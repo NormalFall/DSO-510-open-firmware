@@ -203,7 +203,8 @@ Pages and shared UI state (`src/page/`, headers next to their sources):
 - `src/page/app_debug.c` — console/scope/buttons/house/siggen/GUI tasks, the
   button event queue, `ui_state_t`, status page
 - `src/page/app_test.c` — interactive test page: button coverage, probe
-  calibration, generator loop test + its progress page (`APP_SCREEN_TEST_RUN`)
+  calibration, generator loop test + its progress page (`APP_SCREEN_TEST_RUN`),
+  and the DAC-driven trigger test
 
 Entry point, kernel glue and console transport (`src/`):
 
@@ -343,7 +344,8 @@ The scope front end is free-running:
 ```text
 PB0..PB7  external ADC data bus (input)
 PB8       TMR4_CH3 sample clock output
-PA0       EXINT0 trigger input (hardware trigger not used yet)
+PA0       EXINT0 trigger input (stock firmware has a handler but never arms it;
+          see ../docs/notes/trigger.md)
 DMA1 C7   GPIOB.IDT -> memory, 8-bit, TMR4 overflow request
 ```
 
@@ -447,6 +449,25 @@ Loop test         Wire the generator output (PA4) into the probe input and
                   the per-waveform checklist lives on the loop-test page and
                   in `test report`.  The test parks and restores the probe
                   calibration, the front-end range and the generator settings.
+Trigger test      **Hold DOWN ~2 s** (or `test trig`) with the generator
+                  output wired into the probe input.  The page programs the
+                  generator to a square wave (1 kHz, 20 % high) and feeds the
+                  capture through the same trigger detection the scope task
+                  uses (`dso510_scope_find_trigger()`), so here the DAC is the
+                  trigger source.  It checks that a rising edge is found at
+                  all, that the next one is exactly one period later (100
+                  samples at 100 kHz), that the falling edge follows one high
+                  time later (20 samples) and that a level above the top or
+                  below the bottom of the waveform finds nothing - i.e. the
+                  level really is used.  The level comes from the capture
+                  itself (mid of min/max) because the front end is AC coupled.
+                  Result: `Trigger test PASS` plus `rise`, `fall`, `period`,
+                  `high`, `level` and the swing, or `FAIL` naming the check.
+                  The trigger *index* is not checked for repeatability: the
+                  capture is free-running, so the record starts wherever the
+                  arming lands and the crossing moves between captures (making
+                  the record start on the trigger is the TMR12/EXINT0 work in
+                  `docs/notes/trigger.md`).
 Loop test page    Starting the loop test switches the LCD to a page of its
                   own (header still `DSO-510 TEST`): one row per waveform with
                   `ok` / `no` / `...`, the failing check named next to a red
@@ -487,7 +508,9 @@ test ref [mVpp]      amplitude of the CAL signal (default 3000 mVpp); a done
                      calibration is invalidated when it changes
 test key <n>         inject a button press (2..9) through the test-page path;
                      `test key 2` starts the loop test (and its progress
-                     page), `test key 8` closes that page again
+                     page), `test key 4` runs the trigger test, `test key 8`
+                     closes the progress page again
+test trig            run the trigger test (same path as holding DOWN)
                      (scripted testing, no hands required).  An injected
                      RUN/OK has no pin to hold, so it acts as a completed
                      hold and starts the test immediately.

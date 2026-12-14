@@ -10,7 +10,8 @@
  *
  * This is a free-running capture.  Triggering is done in software on the
  * captured buffer; the stock app's EXINT0/TMR12 hardware trigger path can be
- * added later without changing the API.
+ * added later without changing the API (the stock image contains that handler
+ * but never arms the line - see docs/notes/trigger.md).
  */
 
 #include "regs.h"

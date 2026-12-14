@@ -226,7 +226,8 @@ the RAM framebuffer, so the same 8080 data register can be fed by DMA.
 | --- | --- |
 | 8-bit sample data | PB0–PB7 (`GPIOB.IDT`, read by DMA) |
 | sample clock | PB8 = `TMR4_CH3` AF output |
-| trigger | PA0 = `EXINT0` input |
+| trigger | PA0 = `EXINT0` input (see [`trigger.md`](trigger.md): the ISR exists
+  but no code in the image ever arms the line) |
 | capture DMA | DMA1 C3, C5, C7; DMA2 C1, C2 |
 | timing | TMR3, TMR4, TMR5, TMR8 |
 | trigger/holdoff | TMR12, TMR13, TMR8 |
@@ -234,8 +235,10 @@ the RAM framebuffer, so the same 8080 data register can be fed by DMA.
 The DMA streams read `0x40010C08` (`GPIOB.IDT`) into a 30100-byte sample buffer
 at `0x20000280` (30100 = `0x7594` samples).  The fast path (`FUN_0801AD00`)
 sets up four interleaved DMA channels of 7525 samples each; the slow path
-(`FUN_0801A95C`) uses one DMA channel and TMR3.  `EXINT0` handles the trigger
-and adjusts TMR12 to place the trigger point.
+(`FUN_0801A95C`) uses one DMA channel and TMR3.  The `EXINT0` handler
+(`0x08009360`) would place the trigger point by retiming TMR12, and `task_osc`
+does the same from a software scan of the buffer - details, the settings map and
+the evidence that `EXINT0` is never enabled are in [`trigger.md`](trigger.md).
 
 This matches a 48 MSa/s equivalent-time/interleaved capture scheme: the MCU
 clocks the external ADC and reads its parallel bus, while the FPGA/ADC does the
