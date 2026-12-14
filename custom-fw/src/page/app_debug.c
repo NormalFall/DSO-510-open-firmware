@@ -14,6 +14,7 @@
 #include "dso510.h"
 #include "gui.h"
 #include "battery.h"
+#include "siggen.h"
 #include "dso510_rtos.h"
 #include "usb_serial.h"
 
@@ -158,8 +159,15 @@ static void draw_status_page(const ui_state_t *ui)
   const int rv = 232;
 
   gui_text(rx, y, "DMA", label, bg, 1);
-  gui_printf(rv, y, ui->dma_ok > 0 ? good : accent, bg, 2, "%s",
-             ui->dma_ok > 0 ? "run" : (ui->dma_ok == 0 ? "sw" : "?"));
+  gui_printf(rv, y,
+             ui->dma_ok == SIGGEN_DMA_OFF ? label
+             : (ui->dma_ok > 0 ? good : accent),
+             bg, 2, "%s",
+             ui->dma_ok > 0 ? "run"
+                           : (ui->dma_ok == SIGGEN_DMA_SOFTWARE
+                                  ? "sw"
+                                  : (ui->dma_ok == SIGGEN_DMA_OFF ? "off"
+                                                                  : "?")));
 
   gui_text(rx, y + dy, "Rate", label, bg, 1);
   gui_printf(rv, y + dy, value, bg, 2, "%lu kHz",
@@ -360,7 +368,6 @@ void app_house_task(void *arg)
   (void)arg;
   TickType_t last_wake = xTaskGetTickCount();
   TickType_t held_since = 0;
-  uint32_t start_ms = millis();
   int held_key = 0;
 
   for (;;) {
@@ -403,29 +410,51 @@ void app_house_task(void *arg)
      * monitor) and publishes the module snapshot; this task owns ADC1 and is
      * the only caller.  The GUI and the console read the snapshot. */
     (void)battery_poll(millis());
+  }
+}
 
-    /* DAC: confirm the DMA-driven sine is running, otherwise fall back to
-     * software stepping like the bare-metal build did. */
+/*
+ * Signal generator supervisor.  The generator itself is board-level code
+ * (src/dso510/siggen.c); it needs a task to be usable, because nothing else
+ * notices that the DMA stopped moving samples - without this task a broken
+ * DMA path would just freeze the output instead of falling back to software
+ * stepping.
+ *
+ * The output is **off until something asks for it**: the `siggen`/`sine on`
+ * console commands enable it, the test page's loop test enables it for the
+ * duration of the run and restores the previous state afterwards.  This task
+ * only supervises whatever is currently programmed.
+ */
+void app_siggen_task(void *arg)
+{
+  (void)arg;
+  TickType_t last_wake = xTaskGetTickCount();
+  int reported = SIGGEN_DMA_OFF - 1; /* nothing published yet */
+
+  for (;;) {
+    vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(20));
+
+    /* siggen_poll() applies no configuration itself, prints nothing and does
+     * not take the ui lock: it only verifies the DMA path, steps the DAC in
+     * software fallback mode and returns the resulting state.  Publishing
+     * (ui->dma_ok) and the one-shot status line stay here. */
+    int dma = siggen_poll(millis());
+    if (dma == reported) {
+      continue;
+    }
+    reported = dma;
+
     ui_state_t *ui = app_ui_lock();
-    int dma_ok = ui->dma_ok;
+    ui->dma_ok = dma;
     app_ui_unlock();
 
-    if (dma_ok < 0) {
-      if ((millis() - start_ms) >= 100u) {
-        dma_ok = dac_dma_running();
-        ui = app_ui_lock();
-        ui->dma_ok = dma_ok;
-        app_ui_unlock();
-        uart_printf("\r\nDMA2 C3  : %s\r\n> ",
-                    dma_ok ? "running" : "not running");
-        if (!dma_ok) {
-          uart_puts("falling back to software DAC updates\r\n> ");
-        }
-        app_ui_refresh();
-      }
-    } else if (!dma_ok) {
-      dac_software_step();
+    if (dma == SIGGEN_DMA_SOFTWARE) {
+      uart_puts("\r\nDMA2 C3  : not running, falling back to software DAC "
+                "updates\r\n> ");
+    } else if (dma == SIGGEN_DMA_RUNNING) {
+      uart_puts("\r\nDMA2 C3  : running\r\n> ");
     }
+    app_ui_refresh();
   }
 }
 

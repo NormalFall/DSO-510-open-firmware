@@ -1,14 +1,17 @@
 /*
  * RTOS application layer for the DSO-510 custom firmware.
  *
- * The firmware is split into four tasks:
+ * The firmware is split into five tasks:
  *
  *   console  (prio 4)  USB CDC + USART1 command line, owns all console output
  *                      and the in-app updater loop
  *   scope    (prio 3)  owns TMR4/DMA1 channel 7 and the ADC sample buffer;
  *                      captures are requested over a queue
- *   house    (prio 2)  10 ms key scan + long press + DAC/DMA supervision +
- *                      1 s battery sample (owns ADC1)
+ *   house    (prio 2)  10 ms key scan + long press + 1 s battery sample
+ *                      (owns ADC1)
+ *   siggen   (prio 2)  supervises the DAC1/TMR6/DMA2 C3 signal generator
+ *                      (src/dso510/siggen.c): confirms the DMA moves samples
+ *                      and falls back to software stepping when it does not
  *   gui      (prio 1)  redraws the 320x240 framebuffer on notification or
  *                      once per second
  *
@@ -31,12 +34,14 @@
 #define APP_PRIO_CONSOLE 4
 #define APP_PRIO_SCOPE   3
 #define APP_PRIO_HOUSE   2
+#define APP_PRIO_SIGGEN  2
 #define APP_PRIO_GUI     1
 
 /* Stack sizes in words (4 bytes each). */
 #define APP_STACK_CONSOLE 768
 #define APP_STACK_SCOPE   512
 #define APP_STACK_HOUSE   320
+#define APP_STACK_SIGGEN  320
 #define APP_STACK_GUI     512
 
 #define APP_SCOPE_MAX_SAMPLES 1024
@@ -77,6 +82,26 @@ typedef enum {
   TEST_CAL_FAIL,       /* capture or sanity check failed */
 } test_cal_state_t;
 
+/* Generator loop test (RUN on the test page): the generator output is wired
+ * back into the probe input, one waveform is captured per case and compared
+ * against the windows measured on hardware.  Results are page state, not
+ * board state - the checklist mirrors them for the GUI. */
+#define TEST_LOOP_COUNT 8u
+
+typedef struct {
+  uint32_t done_mask;  /* bit n: case n has a verdict */
+  uint32_t pass_mask;  /* bit n: case n passed */
+  int running;         /* a run is in progress */
+  int error;           /* last capture error, 0 = ok */
+  uint32_t pp;         /* peak-to-peak counts of the last case */
+  uint32_t seq;        /* bumped when a run finishes */
+  uint32_t last;       /* index of the last measured case */
+  /* Per case: which check failed.  0 = pass, otherwise the check id defined
+   * by app_test.c (amplitude, duty, crossings, period, ...).  Only used to
+   * explain a FAIL in `test report`; the GUI shows ok/no. */
+  uint8_t why[TEST_LOOP_COUNT];
+} test_loop_t;
+
 /* Test-page state.  The calibration *results* are not here: they live in the
  * board-level module (src/dso510/cal.h) and are applied by the capture
  * pipeline.  This struct only tracks the page's own state machine. */
@@ -90,6 +115,8 @@ typedef struct {
   uint32_t ref_mv;     /* peak-to-peak amplitude of the cal signal (mV) */
   int swept;           /* number of front-end ranges the last sweep tried */
   uint32_t cal_ms;     /* millis() of the last calibration step */
+
+  test_loop_t loop;    /* generator -> probe loop test (RUN) */
 } test_state_t;
 
 typedef struct {
@@ -128,6 +155,7 @@ void app_ui_init(void);   /* mutex + key queue, call before task creation */
 void app_console_task(void *arg);
 void app_scope_task(void *arg);
 void app_house_task(void *arg);
+void app_siggen_task(void *arg);
 void app_gui_task(void *arg);
 
 /* ------------------------------------------------------------------ */

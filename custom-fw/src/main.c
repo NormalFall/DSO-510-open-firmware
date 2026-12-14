@@ -12,9 +12,9 @@
  * The console is the only writer to the serial ports, so the other tasks post
  * events (keys) or state (scope results, GUI dirty flags) instead of printing.
  *
- * Console commands: help, info, flash, keys, lcd, sine on|off, buzzer off,
- * scope, battery, test, selftest, tasks, off, iap hold, iapflag, dump,
- * locktest, update.
+ * Console commands: help, info, flash, keys, lcd, siggen, sine on|off,
+ * buzzer off, scope, battery, test, selftest, tasks, off, iap hold, iapflag,
+ * dump, locktest, update.
  */
 
 #include "FreeRTOS.h"
@@ -24,6 +24,7 @@
 #include "dso510.h"
 #include "battery.h"
 #include "buzzer.h"
+#include "siggen.h"
 #include "dso510_rtos.h"
 #include "usb_serial.h"
 #include "update.h"
@@ -59,8 +60,13 @@ static void print_help(void)
   uart_puts("  flash       read W25Q64 JEDEC/MID\r\n");
   uart_puts("  keys        raw state of each button (PWR, RUN, UP, ...)\r\n");
   uart_puts("  lcd         re-init LCD and redraw the status page\r\n");
-  uart_puts("  sine on     start DAC sine\r\n");
-  uart_puts("  sine off    stop DAC sine\r\n");
+  uart_puts("  siggen      print the signal generator state\r\n");
+  uart_puts("  siggen on|off  start / stop the signal generator output\r\n");
+  uart_puts("              (off after boot; a wave or 'on' starts it)\r\n");
+  uart_puts("  siggen <wave> [hz] [mVpp] [duty]\r\n");
+  uart_puts("              sine square full revstep saw half lorentz sink\r\n");
+  uart_puts("  sine on     alias for 'siggen sine' + start\r\n");
+  uart_puts("  sine off    alias for 'siggen off'\r\n");
   uart_puts("  buzzer off  silence the buzzer\r\n");
   uart_puts("  scope [n] [hz]  capture external ADC and print CSV\r\n");
   uart_puts("  battery     battery voltage, capacity, charger state\r\n");
@@ -84,77 +90,6 @@ static void print_help(void)
   uart_puts("  dacrate     measure the DAC DMA request rate (want ~100 kHz)\r\n");
   uart_puts("  locktest    verify PD13 GPIO write-protect lock\r\n");
   uart_puts("  update <len> <crc32>  stage and program a new app image\r\n");
-}
-
-/* ------------------------------------------------------------------ */
-/* DAC/DMA diagnostics                                                */
-/* ------------------------------------------------------------------ */
-static void cmd_dacdbg(void)
-{
-  DMA_Channel_Type *ch = DMA_CH(DMA2_BASE, 3);
-
-  dac_init();
-  dac_start();
-  delay_ms(20);
-
-  uint32_t ctrl1 = TMR6->ctrl1, ctrl2 = TMR6->ctrl2, iden = TMR6->iden;
-  uint32_t div = TMR6->div, pr = TMR6->pr;
-  uint32_t cval_a = TMR6->cval;
-  uint32_t dacctrl = DAC->ctrl;
-  uint32_t c3 = ch->ctrl, dt_a = ch->dtcnt;
-  uint32_t pa = ch->paddr, ma = ch->maddr;
-  uint32_t sts = DMA_STS(DMA2_BASE);
-  uint32_t sel0 = DMA_SRC_SEL0(DMA2_BASE), sel1 = DMA_SRC_SEL1(DMA2_BASE);
-
-  delay_ms(5);
-  uint32_t cval_b = TMR6->cval, dt_b = ch->dtcnt;
-  delay_ms(5);
-  uint32_t cval_c = TMR6->cval, dt_c = ch->dtcnt;
-
-  uart_printf("tmr6 ctrl1=%08lX ctrl2=%08lX iden=%08lX div=%lu pr=%lu\r\n",
-              (unsigned long)ctrl1, (unsigned long)ctrl2,
-              (unsigned long)iden, (unsigned long)div, (unsigned long)pr);
-  uart_printf("tmr6 cval=%lu %lu %lu (should count up)\r\n",
-              (unsigned long)cval_a, (unsigned long)cval_b,
-              (unsigned long)cval_c);
-  uart_printf("dac  ctrl=%08lX (want D1EN|TRGEN|DMAEN)\r\n",
-              (unsigned long)dacctrl);
-  uart_printf("dma2 c3ctrl=%08lX dtcnt=%lu %lu %lu\r\n",
-              (unsigned long)c3, (unsigned long)dt_a, (unsigned long)dt_b,
-              (unsigned long)dt_c);
-  uart_printf("dma2 c3paddr=%08lX c3maddr=%08lX\r\n",
-              (unsigned long)pa, (unsigned long)ma);
-  uart_printf("dma2 sts=%08lX sel0=%08lX sel1=%08lX\r\n",
-              (unsigned long)sts, (unsigned long)sel0, (unsigned long)sel1);
-}
-
-static void cmd_dacrate(void)
-{
-  DMA_Channel_Type *ch = DMA_CH(DMA2_BASE, 3);
-
-  dac_init();
-  dac_start();
-  delay_ms(5);
-
-  /* One-shot 64K transfer: time how long the DAC requests take. */
-  ch->ctrl = 0;
-  ch->dtcnt = 0xFFFFu;
-  ch->ctrl = 0x0691u; /* 0x06B1 without loop mode */
-  uint32_t t0 = millis();
-  while ((ch->dtcnt & 0xFFFFu) != 0u) {
-    if ((millis() - t0) > 3000u) {
-      break;
-    }
-  }
-  uint32_t elapsed = millis() - t0;
-  uint32_t done = 0xFFFFu - (ch->dtcnt & 0xFFFFu);
-
-  dac_init(); /* back to the circular 100-sample configuration */
-  dac_start();
-
-  uart_printf("dacrate: %lu transfers in %lu ms -> %lu Hz request rate\r\n",
-              (unsigned long)done, (unsigned long)elapsed,
-              (unsigned long)(elapsed ? (done * 1000u / elapsed) : 0u));
 }
 
 static void dump_region(uint32_t address, uint32_t length)
@@ -394,6 +329,87 @@ static void cmd_test(const char *args)
   }
 }
 
+/* Signal generator (board-level DAC1/TMR6/DMA2 C3 path, siggen.c). */
+static void print_siggen(void)
+{
+  siggen_state_t st;
+  siggen_snapshot(&st);
+
+  uart_printf("siggen: %s %lu Hz, %lu mVpp, duty %lu%%\r\n",
+              siggen_wave_name(st.wave), (unsigned long)st.hz,
+              (unsigned long)st.mv, (unsigned long)st.duty);
+  uart_printf("        %s, tmr6 div=%lu pr=%lu, output %s\r\n",
+              st.running ? "running" : "stopped", (unsigned long)st.div,
+              (unsigned long)st.pr,
+              st.dma == SIGGEN_DMA_RUNNING
+                  ? "dma"
+                  : (st.dma == SIGGEN_DMA_SOFTWARE
+                         ? "software"
+                         : (st.dma == SIGGEN_DMA_OFF ? "off" : "?")));
+}
+
+/* siggen [on|off|<wave> [hz] [mVpp] [duty]] */
+static void cmd_siggen(const char *args)
+{
+  while (*args == ' ') {
+    args++;
+  }
+  if (*args == '\0') {
+    print_siggen();
+    return;
+  }
+  if (strcmp(args, "on") == 0) {
+    siggen_start();
+    print_siggen();
+    return;
+  }
+  if (strcmp(args, "off") == 0) {
+    siggen_stop();
+    uart_puts("siggen off\r\n");
+    return;
+  }
+
+  char name[16];
+  size_t n = 0;
+  while (*args != '\0' && *args != ' ' && n < sizeof(name) - 1u) {
+    name[n++] = *args++;
+  }
+  name[n] = '\0';
+
+  siggen_wave_t wave;
+  if (!siggen_wave_from_name(name, &wave)) {
+    uart_printf("unknown wave '%s': sine square full revstep saw half "
+                "lorentz sink\r\n",
+                name);
+    return;
+  }
+
+  siggen_set_wave(wave);
+
+  char *p = (char *)args;
+  while (*p == ' ') {
+    p++;
+  }
+  if (*p != '\0') {
+    siggen_set_frequency((uint32_t)strtoul(p, &p, 0));
+    while (*p == ' ') {
+      p++;
+    }
+    if (*p != '\0') {
+      siggen_set_amplitude((uint32_t)strtoul(p, &p, 0));
+      while (*p == ' ') {
+        p++;
+      }
+      if (*p != '\0') {
+        siggen_set_duty((uint32_t)strtoul(p, &p, 0));
+      }
+    }
+  }
+
+  siggen_start();
+  print_siggen();
+}
+
 /* Analog front-end range switch (stock FUN_08008834).  The pins are inputs
  * driven through their pull direction, so read the pull back from ODT. */
 static void cmd_frontend(const char *args)
@@ -442,7 +458,10 @@ static void handle_command(const char *cmd)
       }
     }
     uart_printf("dma      : %s\r\n",
-                dma_ok > 0 ? "running" : (dma_ok == 0 ? "software" : "?"));
+                dma_ok > 0 ? "running"
+                           : (dma_ok == SIGGEN_DMA_SOFTWARE
+                                  ? "software"
+                                  : (dma_ok == SIGGEN_DMA_OFF ? "off" : "?")));
     uart_printf("heap     : %lu free, %lu min ever\r\n",
                 (unsigned long)xPortGetFreeHeapSize(),
                 (unsigned long)xPortGetMinimumEverFreeHeapSize());
@@ -468,12 +487,14 @@ static void handle_command(const char *cmd)
     app_ui_reinit_lcd();
     uart_puts("LCD re-initialised by the GUI task\r\n");
   } else if (strcmp(cmd, "sine on") == 0) {
-    dac_init();
-    dac_start();
+    siggen_set_wave(SIGGEN_SINE);
+    siggen_start();
     uart_puts("DAC sine on\r\n");
   } else if (strcmp(cmd, "sine off") == 0) {
-    dac_stop();
+    siggen_stop();
     uart_puts("DAC sine off\r\n");
+  } else if (strcmp(cmd, "siggen") == 0 || strncmp(cmd, "siggen ", 7) == 0) {
+    cmd_siggen(cmd + 6);
   } else if (strcmp(cmd, "buzzer off") == 0) {
     buzzer_off();
     uart_puts("buzzer off\r\n");
@@ -529,8 +550,14 @@ static void handle_command(const char *cmd)
     ui_state_t *ui = app_ui_lock();
     int dma_ok = ui->dma_ok;
     app_ui_unlock();
-    uart_printf("  dac dma     : %s\r\n",
-                dma_ok > 0 ? "running" : "software/unknown");
+    if (dma_ok == SIGGEN_DMA_RUNNING || dma_ok == SIGGEN_DMA_SOFTWARE) {
+      uart_printf("  dac dma     : %s\r\n",
+                  dma_ok > 0 ? "running" : "software fallback");
+    } else {
+      /* The generator is off by default: probe the path and put it back. */
+      uart_printf("  dac dma     : %s (probed)\r\n",
+                  siggen_selftest() ? "PASS" : "FAIL, no DMA requests");
+    }
     uart_printf("  heap        : %lu free\r\n",
                 (unsigned long)xPortGetFreeHeapSize());
   } else if (strncmp(cmd, "update", 6) == 0) {
@@ -557,9 +584,9 @@ static void handle_command(const char *cmd)
                 (unsigned long)GPIOD->idt,
                 (unsigned long)GPIOD->wpr);
   } else if (strcmp(cmd, "dacdbg") == 0) {
-    cmd_dacdbg();
+    siggen_debug_dump();
   } else if (strcmp(cmd, "dacrate") == 0) {
-    cmd_dacrate();
+    siggen_rate_test();
   } else if (strncmp(cmd, "dump", 4) == 0) {
     uint32_t address = 0x08000000u;
     uint32_t length = 0x7000u;
@@ -721,9 +748,10 @@ int main(void)
   gui_init();
   uart_puts("LCD init done\r\n");
 
-  dac_init();
-  dac_start();
-  uart_puts("DAC/TMR6/DMA2 started (1 kHz sine on PA4)\r\n");
+  if (siggen_init() != 0) {
+    uart_puts("siggen: failed to create the generator mutex\r\n");
+  }
+  uart_puts("siggen: ready (PA4 off; 'siggen sine' or 'sine on' starts it)\r\n");
   frontend_init();
   uart_printf("analog front end ready (range %d, stock saved %d)\r\n",
               frontend_range(), frontend_saved_range());
@@ -759,11 +787,12 @@ int main(void)
   ui_state_t *ui = app_ui_lock();
   ui->flash_id = flash_id;
   ui->flash_mid = flash_mid;
-  ui->dma_ok = -1;
+  ui->dma_ok = SIGGEN_DMA_OFF; /* generator is off until asked for */
   app_ui_unlock();
 
   create_task(app_gui_task, "gui", APP_STACK_GUI, APP_PRIO_GUI);
   create_task(app_house_task, "house", APP_STACK_HOUSE, APP_PRIO_HOUSE);
+  create_task(app_siggen_task, "siggen", APP_STACK_SIGGEN, APP_PRIO_SIGGEN);
   create_task(app_scope_task, "scope", APP_STACK_SCOPE, APP_PRIO_SCOPE);
   create_task(app_console_task, "console", APP_STACK_CONSOLE,
               APP_PRIO_CONSOLE);

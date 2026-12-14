@@ -16,6 +16,7 @@
 #include "dso510.h"
 #include "battery.h"
 #include "buzzer.h"
+#include "siggen.h"
 #include "usb_serial.h"
 
 #include <stdarg.h>
@@ -37,8 +38,7 @@ void dso510_init(uint32_t uart_baud)
   backlight_init();
   buzzer_init();
   (void)lcd_init();
-  dac_init();
-  dac_start();
+  (void)siggen_init(); /* prepares DAC1/PA4 only: output stays off */
   frontend_init();
   (void)dso510_scope_init();
   (void)battery_init();
@@ -679,8 +679,7 @@ void power_off(void)
   lcd_cmd(0x10); /* sleep in */
 
   /* Stop the signal generator DMA/timer. */
-  TMR6->ctrl1 &= ~1u;
-  DAC->ctrl = 0;
+  siggen_stop();
 
   /* Release the power hold. */
   gpio_clear(GPIOD, 1u << 3);
@@ -691,105 +690,6 @@ void power_off(void)
   while (1) {
     __asm volatile("wfi");
   }
-}
-
-/* ------------------------------------------------------------------ */
-/* DAC / signal generator                                             */
-/* ------------------------------------------------------------------ */
-static const uint16_t sine_table[100] = {
-    0x800, 0x871, 0x8E1, 0x951, 0x9BF, 0xA2C, 0xA96, 0xAFE, 0xB63, 0xBC4,
-    0xC22, 0xC7B, 0xCD0, 0xD20, 0xD6A, 0xDB0, 0xDEF, 0xE29, 0xE5C, 0xE89,
-    0xEAF, 0xECF, 0xEE8, 0xEF9, 0xF04, 0xF08, 0xF04, 0xEF9, 0xEE8, 0xECF,
-    0xEAF, 0xE89, 0xE5C, 0xE29, 0xDEF, 0xDB0, 0xD6A, 0xD20, 0xCD0, 0xC7B,
-    0xC22, 0xBC4, 0xB63, 0xAFE, 0xA96, 0xA2C, 0x9BF, 0x951, 0x8E1, 0x871,
-    0x800, 0x78E, 0x71E, 0x6AE, 0x640, 0x5D3, 0x569, 0x501, 0x49C, 0x43B,
-    0x3DD, 0x384, 0x32F, 0x2DF, 0x295, 0x24F, 0x210, 0x1D6, 0x1A3, 0x176,
-    0x150, 0x130, 0x117, 0x106, 0x0FB, 0x0F8, 0x0FB, 0x106, 0x117, 0x130,
-    0x150, 0x176, 0x1A3, 0x1D6, 0x210, 0x24F, 0x295, 0x2DF, 0x32F, 0x384,
-    0x3DD, 0x43B, 0x49C, 0x501, 0x569, 0x5D3, 0x640, 0x6AE, 0x71E, 0x78E,
-};
-
-void dac_init(void)
-{
-  CRM_APB2EN |= CRM_APB2EN_GPIOA;
-  CRM_AHBEN |= CRM_AHBEN_DMA2;
-  CRM_APB1EN |= CRM_APB1EN_TMR6 | CRM_APB1EN_DAC;
-
-  /* PA4 = DAC1_OUT, analog. */
-  gpio_config(GPIOA, 1u << 4, GPIO_CFG_ANALOG);
-
-  DAC->ctrl = 0;
-  DAC->d1dth12r = 2048;
-  DAC->ctrl = DAC_CTRL_D1EN | DAC_CTRL_D1OBDIS | DAC_CTRL_D1TRGEN |
-               DAC_CTRL_D1DMAEN;
-
-  /* TMR6: update event = DAC/DMA trigger. 100 samples/period, 1 kHz output:
-   * timer_clk / (1199+1) / (1+1) / 100 = 1 kHz. */
-  TMR6->ctrl1 = 0;
-  TMR6->ctrl2 = (TMR6->ctrl2 & ~0x70u) | 0x20u; /* MMS = update */
-  TMR6->div = 1199;
-  TMR6->pr = 1;
-  /* Overflow DMA request enable (TMR6 IDEN bit 8).  Without this the timer
-   * never issues a request to DMA2 channel 3, the transfer counter stays at
-   * its initial value and dac_dma_running() falls back to software stepping.
-   * TMR4 in dso510_scope.c needs the same bit for its capture channel. */
-  TMR6->iden |= TMR_IDEN_OVFDEN;
-  TMR6->swevt = 1;
-
-  /* DMA2 channel 3: memory -> DAC1 data register, circular, 100 halfwords.
-   * DAC1 is hard-wired to this channel, so the flexible request mux must stay
-   * *disabled* (DMA_SRC_SEL1 bit 24).  Enabling it reroutes channel 3 to the
-   * mux source and the DAC requests are never seen (verified on hardware:
-   * with flex on, no request id 0x00..0xFF moves the transfer counter). */
-  DMA_Channel_Type *ch = DMA_CH(DMA2_BASE, 3);
-  DMA_SRC_SEL1(DMA2_BASE) &= ~(1u << 24);
-  ch->ctrl = 0;
-  ch->dtcnt = 100;
-  ch->paddr = (uint32_t)&DAC->d1dth12r;
-  ch->maddr = (uint32_t)sine_table;
-  DMA_CLR(DMA2_BASE) = 0xF00u;
-  ch->ctrl = 0x06B1u; /* chen, mem->periph, loop, minc, 32/16-bit */
-}
-
-void dac_start(void)
-{
-  TMR6->ctrl1 |= 1u;
-}
-
-void dac_stop(void)
-{
-  TMR6->ctrl1 &= ~1u;
-  DAC->ctrl = 0;
-}
-
-int dac_dma_running(void)
-{
-  DMA_Channel_Type *ch = DMA_CH(DMA2_BASE, 3);
-
-  /* Channel 3 full-transfer flag is bit 9 of the DMA status register. */
-  if (DMA_STS(DMA2_BASE) & (1u << 9)) {
-    DMA_CLR(DMA2_BASE) = (1u << 9);
-    return 1;
-  }
-
-  uint32_t first = ch->dtcnt & 0xFFFFu;
-  delay_ms(5);
-  uint32_t second = ch->dtcnt & 0xFFFFu;
-  if (first == 100u && second == 100u) {
-    /* DMA never moved: stop TMR6 and switch the DAC to direct writes. */
-    TMR6->ctrl1 &= ~1u;
-    DAC->ctrl = DAC_CTRL_D1EN | DAC_CTRL_D1OBDIS;
-    return 0;
-  }
-  return 1;
-}
-
-void dac_software_step(void)
-{
-  static uint32_t idx;
-  DAC->d1dth12r = sine_table[idx % 100u];
-  DAC->swtrg = 1u;
-  idx++;
 }
 
 /* ------------------------------------------------------------------ */

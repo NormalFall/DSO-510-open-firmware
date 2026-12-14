@@ -60,11 +60,7 @@ void power_off(void);
 void system_reset(void);
 void clock_to_hick(void);
 int key_is_down(int code);
-void dac_init(void);
-void dac_start(void);
-void dac_stop(void);
-int dac_dma_running(void);
-void dac_software_step(void);
+/* The signal generator (DAC1/TMR6/DMA2 C3) lives in siggen.h/siggen.c. */
 
 /* ------------------------------------------------------------------ */
 /* Analog front end (input range / attenuator switch)                 */

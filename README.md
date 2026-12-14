@@ -55,12 +55,17 @@ recovery path keeps working forever. In practice that means:
 - **Serial console on the scope's USB port**: open it with any terminal
   program (`/dev/ttyACM*`, 115200 8N1) and type commands to inspect and drive
   the hardware: `help` lists them all.
-- **Signal generator**: a 1 kHz sine wave on the probe output, produced by
-  hardware (timer + DMA), not by busy-waiting in software.
+- **Signal generator**: eight waveforms (sine, square, full/half wave,
+  reverse step, sawtooth, Lorentz, sink pulse) with frequency, amplitude and
+  duty control on the probe output, produced by hardware (timer + DMA) and
+  supervised by its own task, not by busy-waiting in software.  It stays
+  silent until you start it (`siggen sine`, `sine on`) or run the test page's
+  loop test, so PA4 is not driven just because the scope is on.
 - **Oscilloscope capture**: samples the external ADC bus through a timer and
   DMA and streams the trace as CSV over the console, ready to plot.
 - **Runs on FreeRTOS**: a proper real-time kernel with separate tasks for
-  console, scope, keys and the display, instead of one big super-loop.
+  console, scope, keys, signal generator and the display, instead of one big
+  super-loop.
 - **Self-updating**: verified end-to-end in both directions (custom firmware
   ↔ original-style image), so the recovery path is exercised, not assumed.
 

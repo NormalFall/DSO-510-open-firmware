@@ -27,7 +27,7 @@ oscilloscope application.  It exercises the hardware map recovered in
 | LCD | ST7789-class 320x240 panel through XMC bank1; text UI + waveform preview |
 | Backlight / PWM | best-effort copy of `FUN_08019F38` (TMR9 CH1/CH2, TMR14 CH1) |
 | Keys | 9 keys: front panel `PWR`/`RUN`/`UP`/`DOWN`/`MODE`/`AUTO` plus the top wheel `LEFT`/`RIGHT`/`OK`, on PB13/14/15, PC6/7/8/9, PD2/PD13 |
-| Signal generator | DAC1 on PA4, TMR6 + DMA2 channel 3, 1 kHz sine |
+| Signal generator | DAC1 on PA4, TMR6 + DMA2 channel 3; eight stock waveforms, **off after boot** until a console command or the test page enables it |
 | Power | charger/USB detect on PA8; K1 (PD2) powers the unit off by driving PD3 low |
 | Scope | external ADC bus PB0–PB7, PB8 = TMR4_CH3 clock, DMA1 C7, software trigger |
 | Buzzer | TMR11 CH1 (PB9), silent by default; `buzzer_init()` / `buzzer_beep()` |
@@ -44,7 +44,8 @@ there still prints on both consoles.
 | --- | --- | --- | --- |
 | `console` | 4 | 3 KiB | USB CDC + USART1 command line, **only** writer to the consoles, in-app updater loop |
 | `scope` | 3 | 2 KiB | owns TMR4 + DMA1 C7, captures on request, publishes the trace |
-| `house` | 2 | 1.25 KiB | 10 ms key scan, long-press reset, DAC/DMA supervision |
+| `house` | 2 | 1.25 KiB | 10 ms key scan, long-press reset, 1 s battery sample (owns ADC1) |
+| `siggen` | 2 | 1 KiB | supervises DAC1/TMR6/DMA2 C3 when it is running, software fallback if the DMA dies |
 | `gui`  | 1 | 2 KiB | 320x240 framebuffer redraw (notification or 1 s timeout) |
 | `IDLE` | 0 | 0.75 KiB | `wfi` |
 
@@ -181,9 +182,11 @@ implementation is split into:
 
 Board/library layer (`src/dso510/`, headers next to their sources):
 
-- `src/dso510/dso510.c` — clock, GPIO, UART, SPI flash, LCD, keys, DAC, PWM,
+- `src/dso510/dso510.c` — clock, GPIO, UART, SPI flash, LCD, keys, PWM,
   power, analog front end
 - `src/dso510/buzzer.c` — buzzer on TMR11 CH1 (PB9): tone setup, on/off/beep
+- `src/dso510/siggen.c` — signal generator on DAC1/PA4 (TMR6 + DMA2 C3):
+  the eight stock waveforms, frequency/amplitude/duty and the DMA supervisor
 - `src/dso510/scope.c` — external ADC/oscilloscope capture
 - `src/dso510/gui.c` + `src/dso510/font5x7.c` — 320x240 framebuffer,
   text, bars, plots
@@ -196,7 +199,7 @@ Board/library layer (`src/dso510/`, headers next to their sources):
 Pages and shared UI state (`src/page/`, headers next to their sources):
 
 - `src/page/dso510_rtos.h` — task layout, `ui_state_t`, page APIs
-- `src/page/app_debug.c` — console/scope/housekeeping/GUI tasks, `ui_state_t`,
+- `src/page/app_debug.c` — console/scope/house/siggen/GUI tasks, `ui_state_t`,
   status page
 - `src/page/app_test.c` — interactive test page: button coverage + probe
   calibration
@@ -247,7 +250,7 @@ Key API groups:
 | SPI flash | `spi3_init`, `flash_read_jedec_id`, `flash_read_mid`, `flash_cs` |
 | LCD | `lcd_init`, `lcd_fill`, `lcd_color_bars`, `lcd_text_status` |
 | keys | `keys_init`, `keys_scan`, `key_is_down` |
-| DAC | `dac_init`, `dac_start`, `dac_stop`, `dac_dma_running` |
+| DAC / signal generator | `siggen_init`, `siggen_start`, `siggen_stop`, `siggen_set_wave`, `siggen_set_frequency`, `siggen_set_amplitude`, `siggen_set_duty`, `siggen_snapshot`, `siggen_poll`, `siggen_wave_name`, `siggen_wave_from_name` |
 | buzzer | `buzzer_init`, `buzzer_on`, `buzzer_off`, `buzzer_beep(ms)`, `buzzer_is_on` |
 | scope | `dso510_scope_init`, `dso510_scope_capture`, `dso510_scope_find_trigger`, `dso510_scope_print_csv` |
 | calibration | `dso510_cal_init`, `dso510_cal_get`, `dso510_cal_set`, `dso510_cal_clear`, `dso510_cal_valid`, `dso510_cal_apply` |
@@ -417,8 +420,24 @@ Probe calibration Hook the probe to the CAL output and press OK.  One press
                   measures the peak-to-peak count of the calibration signal
                   and reports the probe-referred gain and the full scale at
                   that range.
-live state        battery voltage/capacity, charger, DMA, USB, flash ID,
-                  last key and the GUI frame counter.
+Loop test         Wire the generator output (PA4) into the probe input and
+                  press RUN.  For each of the eight waveforms the page
+                  programs the generator at 1 kHz / 2900 mVpp, captures the
+                  result through the scope path and checks every shape number
+                  against that waveform's own window in `s_loop_cases`:
+                  peak-to-peak amplitude, duty (square/sink are checked
+                  against the duty they were programmed with), mid-level
+                  crossings, the period between upward crossings (the
+                  generator frequency as the ADC sees it), the share of flat
+                  steps and of samples in the bottom/top quarter, the number
+                  of occupied level bins and a rising-step ratio for the
+                  sawtooth.  Crossings use a Schmitt band, so noise does not
+                  invent extra ones.  A failure names the check that broke
+                  (`sine FAIL (crossings out of window)`) in the console line
+                  and in `test report`.  The checklist shows ok/no per
+                  waveform plus "N p-p" of the last capture.  The test parks
+                  and restores the probe calibration, the front-end range and
+                  the generator settings.
 ```
 
 Console side of the same page:
@@ -428,7 +447,7 @@ test                 show the test page (or print its results if active)
 test exit            back to the status page
 test reset           clear button coverage and the calibration results
 test cal             re-arm the wizard ("hook the probe to CAL")
-test report          print the button/calibration results
+test report          print the button, loop-test and calibration results
 test ref [mVpp]      amplitude of the CAL signal (default 3000 mVpp); a done
                      calibration is invalidated when it changes
 test key <n>         inject a button press (2..9) through the same path as
@@ -642,8 +661,13 @@ flash       read W25Q64 JEDEC/MID
 keys        raw state of each button (PWR..LEFT)
 lcd         re-init LCD and redraw the status page
 update      stage and program a new app image (used by tools/update.py)
-sine on     start DAC sine
-sine off    stop DAC sine
+sine on     start the generator (alias for 'siggen sine')
+sine off    stop the generator (alias for 'siggen off')
+siggen      print the generator state (off after boot)
+siggen on|off  start / stop the output
+siggen <wave> [hz] [mVpp] [duty]
+            configure and start; wave is one of
+            sine square full revstep saw half lorentz sink
 buzzer off  silence the buzzer
 scope [n] [hz]  capture external ADC and print CSV
 battery     battery voltage, capacity, charger state
@@ -686,11 +710,37 @@ The panel init sequence and XMC timing are copied from the stock app
 16 bpp, landscape (`MADCTL = 0x60`).  If your panel uses a different
 controller, adjust `lcd_init()`.
 
-## DAC note
+## Signal generator note
 
-The signal generator is TMR6 -> **DMA2 channel 3** -> DAC1 (PA4): the timer
-updates at `240 MHz / 1200 / 2 = 100 kHz`, the DMA walks a 100-entry table in
-loop mode, so the output is a 1 kHz sine.
+The generator lives in `src/dso510/siggen.c` (`siggen.h`); it owns DAC1, TMR6
+and DMA2 channel 3.  The path is TMR6 -> **DMA2 channel 3** -> DAC1 (PA4): the
+timer update walks a 100-entry table in loop mode, so
+
+```text
+f_out = 240 MHz / (DIV + 1) / (PR + 1) / 100
+```
+
+`timer_from_hz()` keeps `PR = 1` whenever the prescaler fits (the stock app
+does the same for f >= 20 Hz) and searches for an exact divisor pair below
+that, so 1 Hz really is 1 Hz.  The eight waveforms are the stock menu entries
+(`Sine Wave`, `Square Wave`, `Full Wave`, `Reverse Step Wave`, `Sawtooth wave`,
+`Half-wave`, `Lorentz waves`, `Sink Pulse`), synthesised at runtime from one
+unit sine table:
+
+```text
+sine      bipolar sine (default, 1 kHz, 2900 mVpp)
+square    bipolar square, duty = high time        (default 50 %)
+full      full-wave rectified sine, bottom-referenced
+revstep   descending 4-level staircase
+saw       linear ramp, -half .. +half
+half      half-wave rectified sine, bottom-referenced
+lorentz   one narrow Lorentzian peak per period, bottom-referenced
+sink      narrow pulse on the bottom rail, width = duty
+```
+
+Amplitude is peak-to-peak inside the DAC's 0..3300 mV window; the rectified and
+pulse shapes sit on the bottom of that window because they are not
+symmetrical.  Duty only affects `square` and `sink`.
 
 Two details that were wrong until they were measured on hardware:
 
@@ -702,11 +752,48 @@ Two details that were wrong until they were measured on hardware:
   the counter move.  This is the opposite of the scope path, which *requires*
   flexible mode on DMA1 C7 (TMR4 overflow, id `0x4F`).
 
-`info` and `selftest` show `dma: running`, and `dacrate` times a one-shot 64K
-transfer to report the request rate (it should match the TMR6 update rate,
-~100 kHz).  If the counter still does not move, the `house` task falls back to
-stepping the DAC from software (a slow sine), and `dacdbg` prints the
+**The output is off after boot.**  `siggen_init()` during bring-up only clocks
+the DAC/DMA2 and synthesises the default 1 kHz sine into the table; TMR6 stays
+stopped and PA4 stays silent - that keeps a fault in the generator path away
+from USB enumeration, and the stock device does not drive PA4 either.  The
+output starts when something asks for it: a console command (`siggen <wave>`,
+`siggen on`, `sine on`) or the test page's loop test, which enables it per case
+and restores the previous state afterwards.  `siggen off` / `sine off` stays in
+effect until the next reboot: the settings are RAM-only, there is no saved
+on/off state.  `dacdbg` and `dacrate` also restore the on/off state they found.
+
+Using the generator takes a task: `siggen` (prio 2, 1 KiB) calls
+`siggen_poll()` every 20 ms, which is what notices that the DMA stopped moving
+samples.  It then stops TMR6, switches the DAC to direct writes and steps the
+table from software (the old house-task fallback), and publishes the result as
+`ui_state_t.dma_ok`, which `info`, `selftest` and the status page show
+(`off` / `running` / `software`).  The console can retune the generator at any
+time (`siggen square 1000 2900 50`, `siggen off`, `siggen sine`); the setters
+take the module's own mutex and re-program the table/timer/DMA immediately.
+
+`info` shows the live state (`dma: off` until the output is started);
+`selftest` does not depend on that: when the generator is stopped it starts it,
+checks that DMA2 C3 moves samples and puts the output back ("dac dma : PASS
+(probed)").  `dacrate` times a one-shot 64K transfer to report the request rate
+(it should match the TMR6 update rate, ~100 kHz).  `dacdbg` prints the
 TMR6/DAC/DMA2 registers.
+
+Loopback test without extra gear: wire the generator output (PA4) to the probe
+input and capture it with the scope:
+
+```text
+frontend 1                 # most sensitive range that still has headroom
+siggen sine 1000 2900      # start it: scope 512 100000 -> ~136 counts p-p
+siggen square 1000 2900 20 # captured high time is exactly 20 %
+siggen saw 1000 2900       # one rising ramp per period
+siggen off                 # p-p collapses to the noise floor
+```
+
+The front end is AC coupled, so this measures amplitude, shape, duty and
+frequency (not the DAC's 1.65 V midpoint).  The DAC output is unbuffered
+(`D1OBDIS`, as in the stock app), which delivers ~78 % of the programmed
+amplitude into the front end; enabling the internal buffer halves it, so leave
+`D1OBDIS` set.
 
 ## Safety
 

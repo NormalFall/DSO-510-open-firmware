@@ -2,9 +2,10 @@
  * Interactive hardware test screen for the DSO-510.
  *
  * Entered with the `test` console command, left with `test exit`.  Unlike the
- * status page it needs a human: it walks through a probe calibration (ground
- * the probe -> press OK, apply a known DC -> press OK) and tracks which of the
- * nine front-panel buttons have been pressed since the screen was armed.
+ * status page it needs a human: it tracks which of the nine front-panel
+ * buttons have been pressed, runs the probe calibration (OK) and the
+ * generator loop test (RUN: the generator output is wired back into the probe
+ * input and every waveform is captured and checked).
  *
  * Design rules (see AGENTS.md):
  *   - the test state lives in ui_state_t and is only touched under the ui
@@ -23,9 +24,9 @@
 
 #include "dso510.h"
 #include "gui.h"
-#include "battery.h"
+#include "cal.h"
+#include "siggen.h"
 #include "dso510_rtos.h"
-#include "usb_serial.h"
 
 #include <stdio.h>
 
@@ -82,6 +83,17 @@ static test_cal_state_t test_state_effective(const ui_state_t *ui)
     return TEST_CAL_IDLE;
   }
   return ui->test.cal_state;
+}
+
+static uint32_t popcount_bits(uint32_t mask, uint32_t bits)
+{
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < bits; i++) {
+    if ((mask >> i) & 1u) {
+      n++;
+    }
+  }
+  return n;
 }
 
 static uint32_t key_bit(int key)
@@ -166,6 +178,11 @@ void app_test_reset(void)
   ui->test.cal_error = 0;
   ui->test.swept = 0;
   ui->test.cal_ms = millis();
+  ui->test.loop.done_mask = 0u;
+  ui->test.loop.pass_mask = 0u;
+  ui->test.loop.running = 0;
+  ui->test.loop.error = 0;
+  ui->test.loop.pp = 0u;
   app_ui_unlock();
 
   dso510_cal_clear();
@@ -209,8 +226,10 @@ static int test_measure(int32_t *mean, int32_t *pp, int *mv)
   int32_t lo = 32767;
   int32_t hi = -32768;
 
-  /* Skip the first samples: the capture start is always a bit dirty. */
-  for (uint32_t i = 3u; i < count; i++) {
+  /* Every sample is usable: dso510_scope_capture() starts the ADC clock
+   * before arming the DMA, so the converter's wake-up codes never land in the
+   * buffer. */
+  for (uint32_t i = 0u; i < count; i++) {
     int32_t v = ui->scope.data[i];
     sum += v;
     if (v < lo) lo = v;
@@ -221,10 +240,10 @@ static int test_measure(int32_t *mean, int32_t *pp, int *mv)
   }
   app_ui_unlock();
 
-  if (count <= 4u) {
+  if (count == 0u) {
     return -4;
   }
-  *mean = sum / (int32_t)(count - 3u);
+  *mean = sum / (int32_t)count;
   *pp = hi - lo;
   return 0;
 }
@@ -342,6 +361,430 @@ static void test_cal_run(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Generator loop test (RUN)                                          */
+/* ------------------------------------------------------------------ */
+/* For this test the generator output is wired back into the probe input
+ * (PA4 -> probe tip, probe ground -> board ground).  Each case sets one
+ * waveform, captures it through the same path as `scope` and compares its
+ * shape numbers with a per-waveform window table measured on that loop (see
+ * AGENTS.md).  Every check is a range, not a threshold, so a wrong waveform
+ * fails on shape and not only on amplitude: the capture has to look like the
+ * wave that was programmed, at the frequency it was programmed with.
+ *
+ * The numbers are raw ADC counts at front-end range 1 with the generator at
+ * 1000 Hz / 2900 mVpp (the values the cases program themselves), measured
+ * over eight runs of the whole page:
+ *
+ *   pp        peak-to-peak counts.  Square and sink reach the full DAC
+ *             swing (142..155), the sine table peaks are quantised lower
+ *             (135..138), the rectified shapes sit between (127..138).
+ *   duty      share of samples above the mid level.  Programmed duty for
+ *             square/sink (20 % -> reads 19 %), shape-dependent otherwise
+ *             (full-wave = 66 %, half-wave = 32 %, Lorentz = 22 %).
+ *   cross     mid-level crossings of 512 samples at 100 kHz = 5.12 periods.
+ *             One per half period: 10 for sine, 20 for the full wave.  The
+ *             crossings are detected with a Schmitt band around the mid
+ *             level (see loop_measure()), otherwise the front-end noise turns
+ *             the sawtooth's slow edge into 12..14 extra crossings.
+ *   period    samples between upward crossings, i.e. the generator frequency
+ *             as seen by the ADC: 100 samples = 1 kHz, 50 for the full wave's
+ *             two humps.  This is the only check that looks at timing rather
+ *             than shape, and it is what makes a retuned generator fail.
+ *   flat/low/high/levels  shape: share of steps within +-2 counts, share of
+ *             samples in the bottom and top quarter, number of occupied
+ *             level bins (> 6 %).  `levels` counts the four plateaus of the
+ *             reverse staircase and the two rails of square/sink; half-wave
+ *             and Lorentz are both bottom-heavy, so they are told apart by
+ *             their top-quarter share (~22 % for the broad sine arc of the
+ *             half-wave, ~12 % for the narrow Lorentz peak - stable even
+ *             when the AC-coupled baseline drifts).
+ *   ramp      sawtooth only: rising steps must outnumber falling ones by 5:1
+ *             (measures ~440 vs ~30 steps; every other waveform is
+ *             symmetric and fails that ratio).
+ *
+ * Each window is the measured spread widened by about three counts or three
+ * points.  `mode` (share of the most occupied level bin) is measured and
+ * printed but not checked: for the half-wave and the Lorentz wave it moves by
+ * ~15 points with the previous case's charge on the coupling capacitor.
+ *
+ * Everything is integer maths on raw ADC counts; nothing here touches the
+ * GPIOs or the timers directly (captures go through app_scope_capture() so
+ * the scope task stays the only owner of TMR4/DMA1). */
+
+/* Inclusive window.  lo > hi means "not checked" (see loop_in()). */
+typedef struct {
+  int16_t lo, hi;
+} loop_range_t;
+
+#define RANGE(lo, hi) \
+  { (int16_t)(lo), (int16_t)(hi) }
+#define NOT_CHECKED   \
+  { (int16_t)1, (int16_t)0 }
+
+typedef struct {
+  const char *name;
+  siggen_wave_t wave;
+  uint32_t duty; /* duty programmed for this case */
+  /* windows, in the order documented above */
+  loop_range_t pp;
+  loop_range_t duty_pct;
+  loop_range_t cross;
+  loop_range_t period;
+  loop_range_t flat_pct;
+  loop_range_t low_pct;
+  loop_range_t high_pct;
+  loop_range_t levels;
+  int16_t rise_over_fall; /* 0 = not checked, else rise >= n*(fall+1) */
+} loop_case_t;
+
+#define LOOP_SKIP      4u   /* drop the first samples after the DMA arms */
+#define LOOP_SETTLE_MS 120u /* waveform switch + AC coupling settle */
+
+/* Windows: measured min..max widened by roughly 3 counts / 3 percent, so a
+ * working unit passes with margin while a wrong waveform, a wrong frequency
+ * or a missing probe fails.  Order: pp, duty, cross, period, flat, low, high,
+ * levels, rise_over_fall. */
+static const loop_case_t s_loop_cases[] = {
+    {"sine", SIGGEN_SINE, 50,
+     RANGE(130, 144), RANGE(48, 52), RANGE(9, 11), RANGE(97, 103),
+     RANGE(33, 50), RANGE(28, 35), RANGE(29, 36), RANGE(7, 8), 0},
+    {"square", SIGGEN_SQUARE, 20,
+     RANGE(138, 160), RANGE(16, 22), RANGE(9, 11), RANGE(97, 103),
+     RANGE(86, 96), RANGE(76, 84), RANGE(15, 22), RANGE(2, 2), 0},
+    {"full", SIGGEN_FULL, 50,
+     RANGE(130, 144), RANGE(63, 69), RANGE(19, 22), RANGE(47, 52),
+     RANGE(13, 26), RANGE(10, 18), RANGE(41, 50), RANGE(6, 8), 0},
+    {"revstep", SIGGEN_REV_STEP, 50,
+     RANGE(135, 154), RANGE(46, 52), RANGE(9, 11), RANGE(97, 103),
+     RANGE(83, 95), RANGE(22, 30), RANGE(20, 28), RANGE(3, 6), 0},
+    {"saw", SIGGEN_SAWTOOTH, 50,
+     RANGE(132, 152), RANGE(48, 57), RANGE(9, 11), RANGE(96, 104),
+     RANGE(81, 93), RANGE(14, 26), RANGE(22, 32), RANGE(6, 8), 5},
+    {"half", SIGGEN_HALF, 50,
+     RANGE(130, 145), RANGE(29, 35), RANGE(9, 11), RANGE(97, 103),
+     RANGE(52, 65), RANGE(52, 63), RANGE(17, 27), RANGE(2, 4), 0},
+    {"lorentz", SIGGEN_LORENTZ, 50,
+     RANGE(122, 136), RANGE(19, 25), RANGE(9, 11), RANGE(96, 104),
+     RANGE(52, 65), RANGE(56, 68), RANGE(9, 16), RANGE(3, 5), 0},
+    {"sink", SIGGEN_SINK_PULSE, 20,
+     RANGE(137, 161), RANGE(16, 22), RANGE(9, 11), RANGE(97, 103),
+     RANGE(86, 96), RANGE(76, 84), RANGE(15, 22), RANGE(2, 2), 0},
+};
+
+_Static_assert(sizeof(s_loop_cases) / sizeof(s_loop_cases[0]) == TEST_LOOP_COUNT,
+               "TEST_LOOP_COUNT must match s_loop_cases");
+
+/* Check ids returned by loop_verdict(); stored in test_loop_t.why so
+ * `test report` can name the check that failed. */
+enum {
+  LOOP_OK = 0,
+  LOOP_BAD_PP,
+  LOOP_BAD_DUTY,
+  LOOP_BAD_CROSS,
+  LOOP_BAD_PERIOD,
+  LOOP_BAD_FLAT,
+  LOOP_BAD_LOW,
+  LOOP_BAD_HIGH,
+  LOOP_BAD_LEVELS,
+  LOOP_BAD_RAMP,
+  LOOP_CHECK_COUNT
+};
+
+static const char *const s_loop_check_names[LOOP_CHECK_COUNT] = {
+    "pass",   "amplitude", "duty",   "crossings", "period",
+    "flat",   "low",       "high",   "levels",    "ramp"};
+
+typedef struct {
+  int32_t pp;     /* peak-to-peak counts */
+  int32_t duty;   /* percent of samples above the mid level */
+  int32_t cross;  /* mid-level crossings */
+  int32_t up;     /* upward mid-level crossings */
+  int32_t period; /* samples between upward crossings, 0 = not measurable */
+  int32_t rise;   /* rising steps */
+  int32_t fall;   /* falling steps */
+  int32_t flat;   /* percent of steps within +-2 counts */
+  int32_t low;    /* percent of samples in the lowest quarter */
+  int32_t high;   /* percent of samples in the top quarter */
+  int32_t mode;   /* percent of samples in the most occupied level bin */
+  int32_t levels; /* occupied level bins (> 6 %) */
+} loop_stats_t;
+
+/* One capture, analysed under the ui lock (no 2 KiB copy).  The caller keeps
+ * the probe calibration cleared so the samples are raw counts. */
+static int loop_measure(loop_stats_t *st)
+{
+  int rc = app_scope_capture(TEST_SAMPLES, TEST_RATE, TEST_TIMEOUT_MS);
+  if (rc != 0) {
+    return rc;
+  }
+
+  ui_state_t *ui = app_ui_lock();
+  uint32_t count = ui->scope.count;
+  if (count <= LOOP_SKIP + 32u) {
+    app_ui_unlock();
+    return -4;
+  }
+
+  int32_t lo = 32767, hi = -32768;
+  for (uint32_t i = LOOP_SKIP; i < count; i++) {
+    int32_t v = ui->scope.data[i];
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  int32_t rng = hi - lo;
+  if (rng < 1) {
+    rng = 1;
+  }
+  int32_t mid = lo + rng / 2;
+
+  /* Schmitt band around the mid level: a crossing counts only once the
+   * sample has left the band, so the ~2-count front-end noise cannot turn one
+   * slow edge into a burst of crossings (the sawtooth ramp moves ~1.4 counts
+   * per sample and used to read 12..14 crossings and a period of 66..100). */
+  int32_t hyst = rng / 32;
+  if (hyst < 2) {
+    hyst = 2;
+  }
+  int32_t up_level = mid + hyst;
+  int32_t down_level = mid - hyst;
+
+  uint32_t n = count - LOOP_SKIP;
+  uint32_t duty = 0, low = 0, high = 0, cross = 0, rise = 0, fall = 0, flat = 0;
+  uint32_t up = 0;
+  int32_t first_up = -1, last_up = -1;
+  uint32_t bins[8] = {0};
+  int32_t prev = ui->scope.data[LOOP_SKIP];
+  int above = prev > mid;
+
+  for (uint32_t i = LOOP_SKIP; i < count; i++) {
+    int32_t v = ui->scope.data[i];
+    if (v > mid) duty++;
+    if (v < lo + rng / 4) low++;
+    if (v > hi - rng / 4) high++;
+    uint32_t b = (uint32_t)(((v - lo) * 8) / rng);
+    bins[b > 7u ? 7u : b]++;
+    if (i > LOOP_SKIP) {
+      if (!above && v >= up_level) {
+        /* Upward crossing: one per period (two for the full wave).  The
+         * first-to-last distance divided by the number of gaps is the
+         * generator period in samples. */
+        above = 1;
+        cross++;
+        up++;
+        if (first_up < 0) {
+          first_up = (int32_t)i;
+        }
+        last_up = (int32_t)i;
+      } else if (above && v <= down_level) {
+        above = 0;
+        cross++;
+      }
+      if (v > prev) rise++;
+      else if (v < prev) fall++;
+      if (v - prev <= 2 && prev - v <= 2) flat++;
+    }
+    prev = v;
+  }
+  app_ui_unlock();
+
+  st->pp = rng;
+  st->duty = (int32_t)(duty * 100u / n);
+  st->low = (int32_t)(low * 100u / n);
+  st->high = (int32_t)(high * 100u / n);
+  st->cross = (int32_t)cross;
+  st->up = (int32_t)up;
+  st->period = (up >= 2u && last_up > first_up)
+                   ? (last_up - first_up) / (int32_t)(up - 1u)
+                   : 0;
+  st->rise = (int32_t)rise;
+  st->fall = (int32_t)fall;
+  st->flat = (int32_t)(flat * 100u / (n - 1u));
+
+  int32_t mode = 0, levels = 0;
+  for (int b = 0; b < 8; b++) {
+    int32_t pct = (int32_t)(bins[b] * 100u / n);
+    if (pct > mode) mode = pct;
+    if (pct > 6) levels++;
+  }
+  st->mode = mode;
+  st->levels = levels;
+  return 0;
+}
+
+/* Inclusive range check; an empty window (lo > hi) is not checked. */
+static int loop_in(loop_range_t w, int32_t v)
+{
+  if (w.lo > w.hi) {
+    return 1;
+  }
+  return v >= w.lo && v <= w.hi;
+}
+
+/* Does one capture look like the waveform we programmed, at the frequency we
+ * programmed?  Returns LOOP_OK or the id of the first check that failed. */
+static int loop_verdict(const loop_case_t *c, const loop_stats_t *st)
+{
+  if (!loop_in(c->pp, st->pp)) {
+    return LOOP_BAD_PP;
+  }
+  if (!loop_in(c->duty_pct, st->duty)) {
+    return LOOP_BAD_DUTY;
+  }
+  if (!loop_in(c->cross, st->cross)) {
+    return LOOP_BAD_CROSS;
+  }
+  if (!loop_in(c->period, st->period)) {
+    return LOOP_BAD_PERIOD;
+  }
+  if (!loop_in(c->flat_pct, st->flat)) {
+    return LOOP_BAD_FLAT;
+  }
+  if (!loop_in(c->low_pct, st->low)) {
+    return LOOP_BAD_LOW;
+  }
+  if (!loop_in(c->high_pct, st->high)) {
+    return LOOP_BAD_HIGH;
+  }
+  if (!loop_in(c->levels, st->levels)) {
+    return LOOP_BAD_LEVELS;
+  }
+  if (c->rise_over_fall > 0 &&
+      st->rise < (int32_t)c->rise_over_fall * (st->fall + 1)) {
+    return LOOP_BAD_RAMP;
+  }
+  return LOOP_OK;
+}
+
+static const char *loop_check_name(int id)
+{
+  if (id < 0 || id >= (int)LOOP_CHECK_COUNT) {
+    return "?";
+  }
+  return s_loop_check_names[id];
+}
+
+static void test_loop_run(void)
+{
+  ui_state_t *ui = app_ui_lock();
+  ui->test.loop.running = 1;
+  ui->test.loop.done_mask = 0u;
+  ui->test.loop.pass_mask = 0u;
+  ui->test.loop.error = 0;
+  ui->test.loop.pp = 0u;
+  ui->test.loop.last = 0u;
+  app_ui_unlock();
+  app_ui_refresh();
+
+  uart_puts("test: loop test, generator output wired into the probe input\r\n");
+
+  /* The windows are in raw counts: park the probe calibration (restored
+   * below), and remember the front end and generator so the page is left
+   * as we found it. */
+  dso510_cal_t cal_prev;
+  dso510_cal_get(&cal_prev);
+  dso510_cal_clear();
+
+  int range_prev = frontend_range();
+  siggen_state_t gen_prev;
+  siggen_snapshot(&gen_prev);
+
+  frontend_set_range(1); /* most sensitive range that still has headroom */
+  delay_ms(20u);
+
+  uint32_t pass_mask = 0u;
+  int rc = 0;
+
+  for (uint32_t i = 0; i < TEST_LOOP_COUNT && rc == 0; i++) {
+    const loop_case_t *c = &s_loop_cases[i];
+
+    siggen_set_wave(c->wave);
+    siggen_set_frequency(1000u);
+    siggen_set_amplitude(2900u);
+    siggen_set_duty(c->duty);
+    siggen_start();
+    delay_ms(LOOP_SETTLE_MS);
+
+    loop_stats_t st;
+    st.pp = 0;
+    st.duty = 0;
+    st.cross = 0;
+    st.up = 0;
+    st.period = 0;
+    st.rise = 0;
+    st.fall = 0;
+    st.flat = 0;
+    st.low = 0;
+    st.high = 0;
+    st.mode = 0;
+    st.levels = 0;
+    rc = loop_measure(&st);
+    int why = (rc == 0) ? loop_verdict(c, &st) : LOOP_CHECK_COUNT;
+    int pass = (why == LOOP_OK);
+    if (pass) {
+      pass_mask |= (1u << i);
+    }
+
+    ui = app_ui_lock();
+    ui->test.loop.done_mask |= (1u << i);
+    ui->test.loop.pass_mask = pass_mask;
+    ui->test.loop.pp = (uint32_t)(st.pp < 0 ? 0 : st.pp);
+    ui->test.loop.error = rc;
+    ui->test.loop.last = i;
+    ui->test.loop.why[i] = (uint8_t)(pass ? LOOP_OK : why);
+    app_ui_unlock();
+    app_ui_refresh();
+
+    if (rc != 0) {
+      uart_printf("test: %-8s capture failed (rc=%d)\r\n", c->name, rc);
+    } else {
+      uart_printf("test: %-8s %s  pp=%ld duty=%ld%% cross=%ld up=%ld "
+                  "period=%ld flat=%ld%% low=%ld%% high=%ld%% mode=%ld%% "
+                  "levels=%ld rise=%ld fall=%ld",
+                  c->name, pass ? "PASS" : "FAIL", (long)st.pp,
+                  (long)st.duty, (long)st.cross, (long)st.up, (long)st.period,
+                  (long)st.flat, (long)st.low, (long)st.high, (long)st.mode,
+                  (long)st.levels, (long)st.rise, (long)st.fall);
+      if (!pass) {
+        uart_printf(" -> %s out of window", loop_check_name(why));
+      }
+      uart_puts("\r\n");
+    }
+  }
+
+  /* Back to how the page was found. */
+  frontend_set_range(range_prev);
+  siggen_set_wave(gen_prev.wave);
+  siggen_set_frequency(gen_prev.hz);
+  siggen_set_amplitude(gen_prev.mv);
+  siggen_set_duty(gen_prev.duty);
+  if (gen_prev.running) {
+    siggen_start();
+  } else {
+    siggen_stop();
+  }
+  if (cal_prev.valid) {
+    dso510_cal_set(&cal_prev);
+  }
+
+  ui = app_ui_lock();
+  ui->test.loop.running = 0;
+  ui->test.loop.seq++;
+  app_ui_unlock();
+
+  if (rc != 0) {
+    uart_printf("test: loop test aborted: capture rc=%d\r\n", rc);
+  } else if (pass_mask == (1u << TEST_LOOP_COUNT) - 1u) {
+    uart_puts("test: loop test PASS (all 8 waveforms)\r\n");
+  } else {
+    uart_printf("test: loop test FAIL, %lu/8 waveforms passed\r\n",
+                (unsigned long)popcount_bits(pass_mask, TEST_LOOP_COUNT));
+  }
+
+  test_refresh_view();
+  app_ui_refresh();
+}
+
+/* ------------------------------------------------------------------ */
 /* Key handling (called by the console task)                          */
 /* ------------------------------------------------------------------ */
 int app_test_screen_chord(int key)
@@ -371,14 +814,19 @@ int app_test_key(int key)
     return 0; /* long-press codes are not button coverage */
   }
 
-  int action = 0; /* 1 = zero step, 2 = reference step, 3 = restart */
+  int action = 0; /* 1 = probe calibration, 2 = generator loop test */
 
   ui_state_t *ui = app_ui_lock();
   ui->test.pressed_mask |= bit;
   ui->test.press_count++;
   ui->test.last_key = key;
 
-  if (key == 8) { /* OK runs the calibration */
+  if (key == KEY_RUN) {
+    /* RUN wires the generator to the probe input and checks every waveform. */
+    if (ui->test.cal_state != TEST_CAL_RUN && !ui->test.loop.running) {
+      action = 2;
+    }
+  } else if (key == KEY_OK) {
     switch (ui->test.cal_state) {
     case TEST_CAL_IDLE:
     case TEST_CAL_DONE:
@@ -395,6 +843,8 @@ int app_test_key(int key)
 
   if (action == 1) {
     test_cal_run();
+  } else if (action == 2) {
+    test_loop_run();
   }
   return 1;
 }
@@ -416,6 +866,16 @@ void app_test_report(void)
    * a mirror that the gui task refreshes. */
   dso510_cal_t c = ui->cal;
   int active = ui->screen == APP_SCREEN_TEST;
+  /* Loop-test results are shared page state: copy them under the lock, like
+   * everything else above (they are read after the unlock no longer). */
+  uint32_t loop_done = ui->test.loop.done_mask;
+  uint32_t loop_pass = ui->test.loop.pass_mask;
+  int loop_running = ui->test.loop.running;
+  uint32_t loop_pp = ui->test.loop.pp;
+  uint8_t loop_why[TEST_LOOP_COUNT];
+  for (uint32_t i = 0; i < TEST_LOOP_COUNT; i++) {
+    loop_why[i] = ui->test.loop.why[i];
+  }
   app_ui_unlock();
 
   uart_printf("test page : %s\r\n", active ? "active" : "not active");
@@ -432,6 +892,27 @@ void app_test_report(void)
     uart_puts("\r\n");
   } else {
     uart_puts("buttons   : PASS (all eight test buttons seen)\r\n");
+  }
+
+  if (loop_running) {
+    uart_puts("loop test : running (generator -> probe input)\r\n");
+  } else if (loop_done == 0u) {
+    uart_puts("loop test : not run - wire PA4 to the probe and press RUN\r\n");
+  } else {
+    uart_printf("loop test : %lu/%u waveforms PASS (last %lu counts p-p)\r\n",
+                (unsigned long)popcount_bits(loop_pass, TEST_LOOP_COUNT),
+                (unsigned)TEST_LOOP_COUNT, (unsigned long)loop_pp);
+    for (uint32_t i = 0; i < TEST_LOOP_COUNT; i++) {
+      if ((loop_done & (1u << i)) == 0u) {
+        continue;
+      }
+      if (loop_pass & (1u << i)) {
+        uart_printf("            %-8s PASS\r\n", s_loop_cases[i].name);
+      } else {
+        uart_printf("            %-8s FAIL (%s out of window)\r\n",
+                    s_loop_cases[i].name, loop_check_name(loop_why[i]));
+      }
+    }
   }
 
   switch (cal) {
@@ -519,10 +1000,6 @@ void app_test_draw(const ui_state_t *ui)
   const test_state_t *t = &ui->test;
   uint32_t seen = t->pressed_mask & TEST_KEY_MASK;
 
-  /* Battery snapshot taken under the ui lock (ui -> battery lock order). */
-  battery_view_t batt;
-  battery_snapshot(&batt);
-
   /* ---------------- buttons ---------------- */
   gui_text(8, 28, "Buttons", label, bg, 1);
   gui_printf(56, 28, seen == TEST_KEY_MASK ? good : value, bg, 1, "%lu/%u",
@@ -595,48 +1072,43 @@ void app_test_draw(const ui_state_t *ui)
     break;
   }
 
-  /* ---------------- live state ---------------- */
-  const int ly = 156;
-  const int lx2 = 168;
+  /* ---------------- generator loop test ---------------- */
+  /* Replaces the old live-state block, which duplicated the status page. */
+  const uint32_t loop_done = t->loop.done_mask;
+  const uint32_t loop_pass = t->loop.pass_mask;
+  const uint32_t loop_ok = popcount_bits(loop_pass, TEST_LOOP_COUNT);
 
-  gui_text(8, ly, "Batt", label, bg, 1);
-  if (batt.valid) {
-    gui_printf(56, ly, batt.pct > 20u ? good : bad, bg, 1,
-               "%lu.%02lu V %lu%%", (unsigned long)(batt.mv / 1000u),
-               (unsigned long)((batt.mv % 1000u) / 10u),
-               (unsigned long)batt.pct);
+  gui_text(8, 146, "Loop test", label, bg, 1);
+  if (t->loop.running) {
+    gui_text(68, 146, "running...", accent, bg, 1);
+  } else if (loop_done == 0u) {
+    gui_text(68, 146, "wire PA4 to probe, press RUN", label, bg, 1);
+  } else if (loop_ok == TEST_LOOP_COUNT) {
+    gui_printf(68, 146, good, bg, 1, "PASS %lu/%u",
+               (unsigned long)loop_ok, (unsigned)TEST_LOOP_COUNT);
   } else {
-    gui_text(56, ly, "--", label, bg, 1);
+    gui_printf(68, 146, bad, bg, 1, "FAIL %lu/%u",
+               (unsigned long)loop_ok, (unsigned)TEST_LOOP_COUNT);
+  }
+  if (loop_done != 0u) {
+    gui_printf(250, 146, label, bg, 1, "%lu p-p", (unsigned long)t->loop.pp);
   }
 
-  gui_text(8, ly + 14, "DMA", label, bg, 1);
-  gui_printf(56, ly + 14, ui->dma_ok > 0 ? good : accent, bg, 1, "%s",
-             ui->dma_ok > 0 ? "running" : (ui->dma_ok == 0 ? "software" : "?"));
+  for (uint32_t i = 0; i < TEST_LOOP_COUNT; i++) {
+    const int x = 8 + (int)(i / 4u) * 160;
+    const int y = 160 + (int)(i % 4u) * 12;
+    const int done = (loop_done & (1u << i)) != 0u;
+    const int pass = (loop_pass & (1u << i)) != 0u;
 
-  gui_text(8, ly + 28, "Flash", label, bg, 1);
-  gui_printf(56, ly + 28, ui->flash_id != 0u ? value : dim, bg, 1, "%06lX",
-             (unsigned long)ui->flash_id);
-
-  gui_text(lx2, ly, "Chg", label, bg, 1);
-  const int charging = battery_charging();
-  gui_printf(lx2 + 48, ly, charging ? accent : value, bg, 1, "%s",
-             charging ? "yes" : "no");
-
-  gui_text(lx2, ly + 14, "USB", label, bg, 1);
-  gui_printf(lx2 + 48, ly + 14,
-             usb_serial_connected() ? good : dim, bg, 1, "%s",
-             usb_serial_connected() ? "yes" : "no");
-
-  gui_text(lx2, ly + 28, "Keys", label, bg, 1);
-  gui_printf(lx2 + 48, ly + 28, value, bg, 1, "%s", key_name(t->last_key));
-
-  gui_text(240, ly + 14, "Cal", label, bg, 1);
-  gui_printf(272, ly + 14, ui->cal.valid ? good : dim, bg, 1, "%s",
-             ui->cal.valid ? "on" : "off");
+    gui_text(x, y, s_loop_cases[i].name,
+             done ? (pass ? good : bad) : dim, bg, 1);
+    gui_text(x + 58, y, done ? (pass ? "ok" : "no") : "--",
+             done ? (pass ? good : bad) : dim, bg, 1);
+  }
 
   /* ---------------- footer ---------------- */
   gui_fill_rect(0, 208, 320, 32, 0x001F);
-  gui_text(8, 213, "OK = run the probe calibration", value, 0x001F, 1);
+  gui_text(8, 213, "RUN = loop test  OK = calibrate", value, 0x001F, 1);
   gui_text(8, 224, "MODE+OK or 'test exit' = leave", 0xC618, 0x001F, 1);
   gui_printf(232, 213, accent, 0x001F, 1, "%lu frames",
              (unsigned long)ui->frames);

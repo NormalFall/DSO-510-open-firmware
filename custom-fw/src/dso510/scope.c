@@ -66,6 +66,49 @@ int dso510_scope_init(void)
   return 0;
 }
 
+/* The external ADC needs its sample clock to be running before it produces
+ * valid data.  Measured on hardware: whenever the clock has been stopped for
+ * more than a few milliseconds, the 5th and 6th sample clock after the restart
+ * come back as garbage codes (96, 98, 116, 219 ... depending on how long the
+ * converter was idle) and the 4 before them are the previous run's last
+ * conversions, so a capture armed together with the clock starts with up to
+ * six wrong samples.  Eight clocks are enough to flush it; keep a margin. */
+#define SCOPE_WARMUP_CLOCKS 16u
+
+static void scope_program_timer(uint32_t div, uint32_t pr)
+{
+  /* TMR4: update event = sample clock; CH3 = 50% clock on PB8. */
+  TMR4->ctrl2 = (TMR4->ctrl2 & ~0x70u) | 0x20u; /* MMS = update */
+  TMR4->div = div;
+  TMR4->pr = pr;
+  TMR4->c3dt = (pr + 1u) / 2u;
+  TMR4->cm2 = (TMR4->cm2 & ~0x70u) | 0x60u; /* CH3 PWM mode 1 */
+  TMR4->cctrl |= 0x300u;                    /* CH3 enable + polarity */
+  TMR4->iden |= TMR_IDEN_OVFDEN;            /* overflow DMA request */
+  TMR4->brk |= 0x8000u;                     /* output enable */
+  TMR4->stctrl |= 0x80u;
+}
+
+/* Wait for `n` update events.  The counter is watched rather than the ISTS
+ * overflow flag: ISTS is clear-by-writing-0, which is easy to get wrong, while
+ * a wrap of CVAL is unambiguous. */
+static void scope_wait_overflows(uint32_t n)
+{
+  uint32_t last = TMR4->cval;
+  uint32_t guard = 20000000u;
+
+  while (n != 0u) {
+    uint32_t now = TMR4->cval;
+    if (now < last) {
+      n--;
+    }
+    last = now;
+    if (guard-- == 0u) {
+      break;
+    }
+  }
+}
+
 int dso510_scope_capture(uint8_t *buf, uint32_t count, uint32_t sample_rate)
 {
   if (buf == 0 || count == 0u) {
@@ -86,6 +129,16 @@ int dso510_scope_capture(uint8_t *buf, uint32_t count, uint32_t sample_rate)
   ch->ctrl = 0;
   DMA_CLR(DMA1_BASE) = (0xFu << 24);
 
+  /* 1. Start the sample clock and let the external ADC settle: arming the DMA
+   *    together with the clock would capture the converter's wake-up codes. */
+  scope_program_timer(div, pr);
+  TMR4->swevt = 1u; /* load the dividers written above */
+  TMR4->ctrl1 = 1u;
+  scope_wait_overflows(SCOPE_WARMUP_CLOCKS);
+
+  /* 2. Now arm the channel: 8-bit, peripheral -> memory, memory increment,
+   *    high priority, enable.  The timer keeps its own (already settled)
+   *    cadence, so this changes nothing about the sample clock. */
   ch->dtcnt = count;
   ch->paddr = (uint32_t)&GPIOB->idt;
   ch->maddr = (uint32_t)buf;
@@ -95,21 +148,8 @@ int dso510_scope_capture(uint8_t *buf, uint32_t count, uint32_t sample_rate)
       (DMA_SRC_SEL1(DMA1_BASE) & ~(0xFFu << 16)) | (0x4Fu << 16);
   DMA_SRC_SEL1(DMA1_BASE) |= (1u << 24); /* flexible mode */
 
-  /* 8-bit, peripheral -> memory, memory increment, high priority, enable. */
+  DMA_CLR(DMA1_BASE) = (0xFu << 24); /* no stale full flag from earlier runs */
   ch->ctrl = 0x3081u;
-
-  /* TMR4: update event = sample clock; CH3 = 50% clock on PB8. */
-  TMR4->ctrl2 = (TMR4->ctrl2 & ~0x70u) | 0x20u; /* MMS = update */
-  TMR4->div = div;
-  TMR4->pr = pr;
-  TMR4->c3dt = (pr + 1u) / 2u;
-  TMR4->cm2 = (TMR4->cm2 & ~0x70u) | 0x60u; /* CH3 PWM mode 1 */
-  TMR4->cctrl |= 0x300u;                    /* CH3 enable + polarity */
-  TMR4->iden |= TMR_IDEN_OVFDEN;            /* overflow DMA request */
-  TMR4->brk |= 0x8000u;                     /* output enable */
-  TMR4->stctrl |= 0x80u;
-  TMR4->swevt = 1u;
-  TMR4->ctrl1 = 1u;
 
   uint32_t timeout = 50000000u;
   while ((DMA_STS(DMA1_BASE) & DMA1_C7_FULL_FLAG) == 0u) {

@@ -47,7 +47,50 @@ Behavioural statements only - no sizes, no hashes:
   few seconds, in both directions (RTOS image <-> bare-metal helper image).
   This exercises the `CONTROL.SPSEL` hand-over for old and new images.
 - The DAC DMA path (TMR6 -> DMA2 C3 -> DAC1) is live and produces the 1 kHz
-  sine on PA4 instead of the software fallback.
+  sine on PA4 instead of the software fallback; the `siggen` task supervises
+  it and `siggen sine|square|full|revstep|saw|half|lorentz|sink` retunes it.
+  **PA4 is silent after boot**: nothing starts the generator until a console
+  command (`siggen …`, `sine on`) or the test page's loop test asks for it,
+  and `siggen off`/`sine off` stays in effect until the next reboot (the
+  settings are RAM-only, there is no saved on/off state).  `selftest` still
+  verifies the DMA path: it starts the generator, checks that DMA2 C3 moves
+  samples and puts the output back the way it found it ("dac dma : PASS
+  (probed)"), and `dacdbg`/`dacrate` restore the previous on/off state too.
+  The status page shows `DMA off` (grey) until the generator runs.
+- The generator can be tested without extra gear by wiring **PA4 to the probe
+  input** (probe tip on the DAC output, ground to board ground): `siggen`
+  drives the table and `scope` captures it.  Verified through that loop: the
+  `square` duty measures exactly 20/50/80 %, `saw` ramps, `full` shows two
+  humps per period, `half` a hump plus a flat half, `lorentz` one narrow peak,
+  `sink` a 20 % pulse and `revstep` four descending levels; 10 kHz and 20 kHz
+  read back as 10.16 kHz / 19.92 kHz (the 100 Hz and 1 kHz estimates are
+  dominated by zero-crossing quantisation and the front end's noise).
+  Amplitude is steady (2900 mVpp -> 136 counts p-p at range 1, +/-1 over 30 s)
+  and linear from 1 Vpp up; the unbuffered DAC output (D1OBDIS, same as the
+  stock `FUN_0801B8DC` 0x1007) delivers roughly 78 % of the programmed
+  amplitude into the front end, and **enabling the internal buffer halves it**
+  (70 counts for the same setting), so keep `D1OBDIS` set.  Amplitudes below
+  ~1 Vpp disappear under the front end's ~40 counts p-p noise floor on the
+  more attenuated ranges, so probe calibration should stay at range 1/5.
+- The test page's **loop test (RUN)** passes 8/8 on that wiring, repeatedly
+  (14 runs back to back in the tightened form) and survives the AC-coupled
+  baseline drift between cases.  Each waveform is checked against its own
+  window table (amplitude, duty, mid-level crossings, upward-crossing period,
+  flat share, bottom/top-quarter share, occupied level bins, and a rising-step
+  ratio for the sawtooth), so a wrong waveform, a wrong frequency or a missing
+  probe fails on the check that broke rather than on a loose threshold.  The
+  period check is the only timing one: 100 samples per upward crossing at
+  1 kHz (50 for the full wave's two humps).  Crossings are detected with a
+  Schmitt band around the mid level; without it the sawtooth's slow edge
+  picks up front-end noise and reads 12..14 crossings with a 66..100-sample
+  period.  `half` and `lorentz` are the pair that needed care: their dominant
+  level bin moves by 15 points depending on what the previous case left on the
+  coupling capacitor, so they are separated by the share of samples in the top
+  quarter instead (~22 % for the half-wave's broad arc, ~12 % for the narrow
+  Lorentz peak, stable across repetitions) - that is why `mode` is printed but
+  not checked.  `test key 2` runs the whole test from the console, and
+  `test report` prints the per-waveform checklist with the failing check
+  (`sine FAIL (crossings out of window)`).
 - The battery reader is live: ADC1 channel 13 (PC3) converts once per second,
   the count is stable to about +/-1 count, a full pack maps to ~4.18 V, the
   `house` task owns the ADC, `selftest` reports the capacity table PASS, and
@@ -98,6 +141,23 @@ Behavioural statements only - no sizes, no hashes:
 - `systick_init()` is still called during bring-up so `delay_ms()` works before
   the scheduler.  Do not remove it; without it USB/LCD bring-up delays become
   no-ops.
+- `systick_init()` must also reset the *inherited* interrupt state (it does):
+  clear the SysTick priority byte in `SHPR3` (`0xE000ED20`, bits 31:24) to 0
+  and clear `BASEPRI`.  Reason (verified on hardware, it hung every in-app
+  update before the fix): the updater jumps into `reset.S` without a chip
+  reset, so the new image inherits the previous image's scheduler state.
+  `xPortStartScheduler()` sets SysTick to the lowest priority (`0xFF`) and
+  FreeRTOS only zeroes `uxCriticalNesting` there too (`port.c` initialises it
+  to `0xaaaaaaaa`, so it is never 0 before the scheduler).  Consequently the
+  *first* critical section used before `vTaskStartScheduler()` -
+  `xSemaphoreCreateMutex()` in `battery_init()` is the first one - raises
+  `BASEPRI` and never lowers it again.  On a cold boot that is harmless
+  because SysTick's priority is still 0 (a reset value, which `BASEPRI` cannot
+  mask); on a warm start it was `0xFF`, so the tick stopped and `delay_ms()`
+  spun forever on a frozen `millis()`.  Symptoms: the LCD keeps the stale
+  frame (`lcd_init()` blanks and re-shows the panel GRAM but the GUI never
+  paints), the host sees D+ attach but never gets a descriptor, and only a
+  power cycle recovers.
 - Kernel-owned exceptions are routed through the names in
   `include/FreeRTOSConfig.h`:
   `#define vPortSVCHandler SVC_Handler` / `#define xPortPendSVHandler PendSV_Handler`.
@@ -106,9 +166,25 @@ Behavioural statements only - no sizes, no hashes:
   asserts the first two at boot.
 - Only the `console` task writes to the consoles (UART or USB CDC).  Other
   tasks post events (`key_event_t`) or shared state; this keeps command
-  output from interleaving.
+  output from interleaving.  The one deliberate exception is the one-shot
+  `DMA2 C3 : running` / `... falling back ...` line the `siggen` task prints
+  when its DMA verdict changes (it came from the `house` task before the
+  generator moved into `src/dso510/siggen.c`); it is CR/LF wrapped and ends
+  with a `> ` prompt.
 - The `scope` task owns TMR4 and DMA1 channel 7.  Do not call
   `dso510_scope_capture()` from another task; use `app_scope_capture()`.
+- The `siggen` task is what makes the signal generator usable: it calls
+  `siggen_poll(millis())` every 20 ms, which verifies that DMA2 C3 is really
+  moving samples and falls back to stepping the DAC from software when it is
+  not, then publishes `ui_state_t.dma_ok`.  It does **not** start anything:
+  the output is off until a command or the test page enables it, and
+  `siggen_poll()` returns `SIGGEN_DMA_OFF` (not `SIGGEN_DMA_UNKNOWN`) while
+  the output is stopped, so `-1` keeps its "still deciding" meaning.  `src/dso510/siggen.c` owns DAC1,
+  TMR6 and DMA2 C3 - do not touch them elsewhere, and configure the generator
+  through `siggen_set_wave()`/`siggen_set_frequency()`/`siggen_set_amplitude()`
+  /`siggen_set_duty()` (safe from any task, its own mutex, never the ui lock).
+  `siggen_debug_dump()`/`siggen_rate_test()` print, so the console task is
+  their only caller.
 - The `house` task owns ADC1 (battery divider on PC3) and calls
   `battery_poll(millis())`; the battery service (`src/dso510/battery.c`) keeps
   the 1 s cadence and publishes a snapshot.  Do not call `battery_read()` from
@@ -151,6 +227,19 @@ Behavioural statements only - no sizes, no hashes:
   owner of TMR4/DMA1.  `app_test_draw()` is called from the `gui` task only.
   Do not call `dso510_scope_capture()` directly from the test code, and do not
   run a capture while holding the ui mutex (the GUI would freeze).
+- The test page has three sections: button coverage, the probe calibration
+  (OK) and the generator **loop test** (RUN).  The loop test drives
+  `siggen_*` for the eight waveforms, captures each one through
+  `app_scope_capture()` and checks integer shape statistics against the
+  per-waveform window table `s_loop_cases` (see the loopback bullet above).
+  The windows are deliberately a range per check, not a threshold, and a
+  failure names the check (`test_loop_t.why`, `LOOP_BAD_*`); when you retune
+  a window, re-measure over several runs and keep the margin at a few counts.
+  It parks the probe calibration for raw counts, forces front-end range 1, and
+  restores the calibration, the range and the generator settings afterwards -
+  keep that save/restore when touching it, and keep the checklist in
+  `ui_state_t.test`
+  (page state), not in the siggen module.
 - `shot` holds the ui mutex for the duration of the 153600-byte dump (that is
   what keeps the framebuffer consistent) and writes the payload with
   `usb_serial_putc()` only - never through `uart_putc()`, which would block on
@@ -348,8 +437,11 @@ custom-fw/
                                headers next to their sources)
     dso510.h                   public board API
     regs.h                     minimal AT32 register map
-    dso510.c                   clocks, GPIO, UART, SPI3/W25Q, LCD, keys, DAC,
-                               power, front end, internal flash, reset
+    dso510.c                   clocks, GPIO, UART, SPI3/W25Q, LCD, keys, power,
+                               front end, internal flash, reset
+    siggen.h/.c                signal generator (board level): DAC1 on PA4,
+                               TMR6 + DMA2 C3, the eight stock waveforms,
+                               frequency/amplitude/duty, DMA supervisor
     buzzer.h/.c                buzzer (board level): TMR11 CH1 on PB9,
                                silent at boot, on/off/beep + the 2 kHz tone
     battery.h/.c               battery service (board level): ADC1 channel 13
@@ -363,8 +455,8 @@ custom-fw/
     update.h/.c                W25Q staging + CRC32 + RAM programmer
   src/page/                    pages + shared UI state
     dso510_rtos.h              RTOS task layout, ui_state_t, page APIs
-    app_debug.c                console/scope/house/GUI task bodies, ui_state_t,
-                               status page
+    app_debug.c                console/scope/house/siggen/GUI task bodies,
+                               ui_state_t, status page
     app_test.c                 interactive test page: button coverage and
                                the probe-calibration measurement
   include/                     kernel/USB configuration headers
@@ -390,8 +482,8 @@ Task layout (see `src/page/dso510_rtos.h`):
 ```text
 console  prio 4  3 KiB    USB/USART console, updater loop (only console writer)
 scope    prio 3  2 KiB    owns TMR4 + DMA1 C7, queue-driven captures
-house    prio 2  1.25 KiB 10 ms keys, long press, DAC/DMA supervision, 1 s
-                         battery sample (owns ADC1)
+house    prio 2  1.25 KiB 10 ms keys, long press, 1 s battery sample (ADC1)
+siggen   prio 2  1 KiB    supervises DAC1/TMR6/DMA2 C3, software fallback
 gui      prio 1  2 KiB    framebuffer redraw on notify or 1 s timeout
 IDLE     prio 0  0.75 KiB wfi
 ```
@@ -419,12 +511,17 @@ Agent-relevant commands:
 
 ```text
 info        uptime, DMA state, heap free/min-ever
-tasks       5 tasks + state/prio/stack high-water marks
+tasks       6 tasks + state/prio/stack high-water marks
 flash       W25Q64 JEDEC/MID (must be EF4017/EF16)
-selftest    clock / SPI flash / battery / scope / DAC-DMA checks
+selftest    clock / SPI flash / battery / scope / DAC-DMA checks (probes the
+            generator path and restores its on/off state)
 battery     raw ADC count, ADC-pin mV, pack mV, capacity %, charger
 scope [n] [hz]  capture external ADC, prints CSV
 dacdbg      TMR6/DAC/DMA2 C3 register dump
+siggen [on|off|<wave> [hz] [mVpp] [duty]]
+                signal generator state / configure; waves are
+                sine square full revstep saw half lorentz sink;
+                off after boot, a wave or 'on' starts it
 dacrate     DAC DMA request rate (expect ~100 kHz)
 dump [a] [n]    hex dump internal flash
 test [exit|reset|cal|report|ref <mV>|key <n>]
@@ -472,8 +569,10 @@ update <len> <crc32>  stage and program a new app image
     `sel0/sel1/c3ctrl/dtcnt` if this ever regresses.
   Both timers also need their `IDEN` overflow-DMA bit (`TMR_IDEN_OVFDEN`,
   bit 8) set, otherwise the timer never requests anything.
-- `dacdbg` / `dacrate` are intentional diagnostics: `dacdbg` re-inits the DAC
-  and dumps TMR6/DAC/DMA2 registers, `dacrate` times a one-shot 64K transfer
+- `dacdbg` / `dacrate` are intentional diagnostics and live in
+  `src/dso510/siggen.c` (`siggen_debug_dump()` / `siggen_rate_test()`): they
+  re-arm the generator, dump the TMR6/DAC/DMA2 registers and time a one-shot
+  64K transfer
   to report the request rate (expect ~100 kHz).
 - RTOS symptom guide:
   - `RTOS ASSERT <file>:<line>` right after the banner: vector table slots
@@ -527,10 +626,15 @@ make update PORT=/dev/ttyACM0
 # on the USB console
 flash          # expect EF4017 / EF16
 selftest       # clock, SPI flash, battery, scope
-info           # uptime, DMA state (want `dma: running`), heap free/min ever
+info           # uptime, DMA state (`off` after boot, `running` after
+               # `siggen sine`), heap free/min ever
 battery        # raw count, adc mV, pack mV, capacity %, charger
 dacrate        # expect ~100 kHz request rate
-tasks          # 5 tasks, stack high-water marks > 0
+tasks          # 6 tasks, stack high-water marks > 0
+siggen         # generator state (sine 1000 Hz, 2900 mVpp, stopped)
+siggen sine    # start it: 1 kHz sine on PA4
+siggen square 1000 2900 50   # retune: 1 kHz square, 50 % duty
+siggen off     # silence PA4 again (stays off until a reboot)
 scope 512 100000
 test               # test page: press the eight test buttons, then calibrate
 test key 8         # inject OK: auto-range + measure the CAL signal
