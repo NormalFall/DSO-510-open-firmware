@@ -59,6 +59,8 @@ static void print_help(void)
   uart_puts("  tasks       FreeRTOS task table\r\n");
   uart_puts("  flash       read W25Q64 JEDEC/MID\r\n");
   uart_puts("  keys        raw state of each button (PWR, RUN, UP, ...)\r\n");
+  uart_puts("  keys flush  drop queued button events\r\n");
+  uart_puts("  pwrdbg      PWR/PD2 EXINT2 shutdown state (diagnostic)\r\n");
   uart_puts("  lcd         re-init LCD and redraw the status page\r\n");
   uart_puts("  siggen      print the signal generator state\r\n");
   uart_puts("  siggen on|off  start / stop the signal generator output\r\n");
@@ -310,8 +312,9 @@ static void cmd_test(const char *args)
       uart_puts("test: the test screen is not active (run `test` first)\r\n");
     } else {
       int code = (int)strtoul(q, NULL, 0);
-      uart_printf("test: injected key %s\r\n", key_name(code));
-      (void)app_test_key(code);
+      uart_printf("test: injected key %s (acts as a completed hold)\r\n",
+                  key_name(code));
+      (void)app_test_key_inject(code);
     }
   } else if (strncmp(p, "ref", 3) == 0) {
     const char *q = p + 3;
@@ -477,12 +480,26 @@ static void handle_command(const char *cmd)
     uart_printf("JEDEC ID : 0x%06lX\r\n", (unsigned long)id);
     uart_printf("MID/Dev  : 0x%04lX\r\n", (unsigned long)mid);
     app_ui_refresh();
-  } else if (strcmp(cmd, "keys") == 0) {
+  } else if (strcmp(cmd, "keys") == 0 || strncmp(cmd, "keys ", 5) == 0) {
+    /* Raw state stays readable straight from the pins, independent of the
+     * event queue; `keys flush` empties the queue between tests. */
+    const char *arg = cmd + 4;
+    while (*arg == ' ') {
+      arg++;
+    }
+    if (strcmp(arg, "flush") == 0) {
+      app_key_flush();
+      uart_puts("keys: event queue flushed\r\n");
+    } else if (*arg != '\0') {
+      uart_puts("keys: usage: keys [flush]\r\n");
+    }
     uart_puts("keys:");
     for (int i = 1; i <= 9; i++) {
       uart_printf(" %s=%d", key_name(i), key_is_down(i));
     }
     uart_puts("\r\n");
+  } else if (strcmp(cmd, "pwrdbg") == 0) {
+    power_key_debug();
   } else if (strcmp(cmd, "lcd") == 0) {
     app_ui_reinit_lcd();
     uart_puts("LCD re-initialised by the GUI task\r\n");
@@ -646,33 +663,38 @@ void app_console_task(void *arg)
     while (app_key_receive(&ev)) {
       switch (ev.kind) {
       case KEY_EVENT_PRESS: {
-        if (app_test_screen_chord(ev.key)) {
-          /* MODE+OK: flip between the status and test pages. */
-          uart_printf("\r\nCHORD %s+%s\r\n", key_name(KEY_MODE),
-                      key_name(KEY_OK));
-          if (app_test_active()) {
-            app_test_exit();
-          } else {
-            app_test_enter();
-          }
-          uart_puts("> ");
-          break;
-        }
         int used = app_test_key(ev.key);
         uart_printf("\r\nKEY %s  (t=%lu ms)%s\r\n> ", key_name(ev.key),
-                    (unsigned long)millis(), used ? " [test]" : "");
+                    (unsigned long)ev.t_ms, used ? " [test]" : "");
         break;
       }
+      case KEY_EVENT_HOLD:
+        (void)app_test_hold(ev.key); /* prints its own console line */
+        break;
+      case KEY_EVENT_CHORD:
+        /* MODE+OK: flip between the status and test pages. */
+        uart_printf("\r\nCHORD %s+%s\r\n", key_name(KEY_MODE),
+                    key_name(KEY_OK));
+        if (app_test_active()) {
+          app_test_exit();
+        } else {
+          app_test_enter();
+        }
+        uart_puts("> ");
+        break;
       case KEY_EVENT_LONG_PRESS:
+        /* The test page needs long holds (and exercises the buttons), so the
+         * 3 s reset escape is parked there.  `iap hold` still works. */
+        if (app_test_active()) {
+          break;
+        }
         uart_printf("\r\nLong press on %s -> reset\r\n", key_name(ev.key));
         delay_ms(50);
         system_reset();
         break;
-      case KEY_EVENT_POWER_OFF:
-        uart_printf("\r\n%s pressed -> power off\r\n", key_name(ev.key));
-        power_off();
-        break;
+      case KEY_EVENT_RELEASE:
       default:
+        /* Raw edge only: no consumer needs it yet. */
         break;
       }
     }
@@ -740,6 +762,7 @@ int main(void)
   uart_printf("MID/Dev  : 0x%04lX\r\n", (unsigned long)flash_mid);
 
   keys_init();
+  power_key_init(); /* PD2 -> EXINT2; armed by the buttons task */
 
   backlight_init();
   buzzer_init();
@@ -791,6 +814,8 @@ int main(void)
   app_ui_unlock();
 
   create_task(app_gui_task, "gui", APP_STACK_GUI, APP_PRIO_GUI);
+  create_task(app_buttons_task, "buttons", APP_STACK_BUTTONS,
+              APP_PRIO_BUTTONS);
   create_task(app_house_task, "house", APP_STACK_HOUSE, APP_PRIO_HOUSE);
   create_task(app_siggen_task, "siggen", APP_STACK_SIGGEN, APP_PRIO_SIGGEN);
   create_task(app_scope_task, "scope", APP_STACK_SCOPE, APP_PRIO_SCOPE);

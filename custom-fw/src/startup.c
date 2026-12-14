@@ -16,6 +16,7 @@ extern void SVC_Handler(void);
 extern void PendSV_Handler(void);
 extern void USART1_IRQHandler(void);
 extern void USBFS_L_CAN1_RX0_IRQHandler(void);
+extern void EXINT2_Handler(void);
 extern void Reset_Handler(void);
 
 void Default_Handler(void)
@@ -32,7 +33,7 @@ __attribute__((section(".vectors"), used)) const void *vector_table[97] = {
     Default_Handler, Default_Handler, PendSV_Handler, SysTick_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
-    Default_Handler, Default_Handler, Default_Handler, Default_Handler,
+    EXINT2_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     Default_Handler, Default_Handler, Default_Handler, Default_Handler,
     USBFS_L_CAN1_RX0_IRQHandler, Default_Handler, Default_Handler, Default_Handler,

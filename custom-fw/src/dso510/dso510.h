@@ -34,6 +34,11 @@ uint32_t flash_read_mid(void);
 
 void keys_init(void);
 int keys_scan(void);
+/* PWR (PD2) shutdown: configured by power_key_init(), then power_key_arm()
+ * enables the EXINT2 falling-edge interrupt once the pin is released. */
+void power_key_init(void);
+int power_key_arm(void); /* 1 = armed, 0 = still held / bad mux */
+void power_key_debug(void);
 /* Key codes as returned by keys_scan() and printed by key_name(). */
 #define KEY_PWR   1
 #define KEY_RUN   2

@@ -3,20 +3,28 @@
  *
  * Entered with the `test` console command, left with `test exit`.  Unlike the
  * status page it needs a human: it tracks which of the nine front-panel
- * buttons have been pressed, runs the probe calibration (OK) and the
- * generator loop test (RUN: the generator output is wired back into the probe
- * input and every waveform is captured and checked).
+ * buttons have been pressed, runs the probe calibration (hold OK) and the
+ * generator loop test (hold RUN: the generator output is wired back into the
+ * probe input and every waveform is captured and checked).  A short tap only
+ * counts for button coverage - the two tests capture for several seconds, so
+ * they need a deliberate hold.  The buttons task (src/page/app_debug.c) owns
+ * the debouncing and timing and posts one HOLD event per press; app_test_hold()
+ * runs the test from that event.
  *
  * Design rules (see AGENTS.md):
  *   - the test state lives in ui_state_t and is only touched under the ui
  *     mutex, so the GUI task can draw a snapshot while keys are handled;
- *   - keys arrive from the house task through the console task, which calls
- *     app_test_key(); nothing here scans the GPIOs;
+ *   - all key input arrives as events from the `buttons` task through the
+ *     console task: app_test_key() for coverage (PRESS) and app_test_hold()
+ *     for the tests (HOLD).  Nothing here scans a pin, measures a hold or
+ *     drains a queue;
  *   - captures run in the console task (the same caller as `scope`), so the
  *     scope task remains the only owner of TMR4/DMA1;
- *   - both tasks may call into this file, so the capture snapshot is a file
- *     static guarded by being console-task-only, and the drawing code only
- *     reads the ui snapshot handed to it.
+ *   - `test key <n>` cannot hold a pin, so it enters through
+ *     app_test_key_inject(), which acts as a completed hold;
+ *   - the capture snapshot is a file static guarded by being
+ *     console-task-only, and the drawing code only reads the ui snapshot
+ *     handed to it.
  */
 
 #include "FreeRTOS.h"
@@ -145,6 +153,7 @@ void app_test_set_ref(uint32_t mv)
 /* ------------------------------------------------------------------ */
 void app_test_enter(void)
 {
+  app_key_flush();
   ui_state_t *ui = app_ui_lock();
   if (ui->test.ref_mv == 0u) {
     /* The CAL output is a 1 kHz square swinging over roughly the 3V3 rail;
@@ -160,6 +169,7 @@ void app_test_enter(void)
 
 void app_test_exit(void)
 {
+  app_key_flush();
   ui_state_t *ui = app_ui_lock();
   ui->screen = APP_SCREEN_STATUS;
   app_ui_unlock();
@@ -170,6 +180,7 @@ void app_test_exit(void)
 
 void app_test_reset(void)
 {
+  app_key_flush();
   ui_state_t *ui = app_ui_lock();
   ui->test.pressed_mask = 0u;
   ui->test.press_count = 0u;
@@ -201,7 +212,7 @@ void app_test_start_cal(void)
   ui->test.cal_error = 0;
   app_ui_unlock();
 
-  uart_puts("test: hook the probe to the CAL output and press OK\r\n");
+  uart_puts("test: hook the probe to the CAL output, hold OK ~2 s\r\n");
   app_ui_refresh();
 }
 
@@ -785,42 +796,16 @@ static void test_loop_run(void)
 }
 
 /* ------------------------------------------------------------------ */
-/* Key handling (called by the console task)                          */
+/* Key handling (called by the console task from the event queue)     */
 /* ------------------------------------------------------------------ */
-int app_test_screen_chord(int key)
+/* What a completed HOLD of `key` would do: 1 = probe calibration, 2 = loop
+ * test, 0 = nothing (a test is already running).  Reads the page state under
+ * the ui mutex; called from the console task only. */
+static int test_key_action(int key)
 {
-  /* MODE+OK toggles the status and test pages.  Whichever of the two is
-   * pressed second is the chord, because the other one is already held -
-   * so this works in both press orders and needs no debounce or queue
-   * post-processing.  Checking the pin here (rather than in the house task)
-   * also means the individual press events keep their normal latency. */
-  if (key == KEY_OK) {
-    return key_is_down(KEY_MODE);
-  }
-  if (key == KEY_MODE) {
-    return key_is_down(KEY_OK);
-  }
-  return 0;
-}
-
-int app_test_key(int key)
-{
-  if (!app_test_active()) {
-    return 0;
-  }
-
-  uint32_t bit = key_bit(key);
-  if (bit == 0u) {
-    return 0; /* long-press codes are not button coverage */
-  }
-
-  int action = 0; /* 1 = probe calibration, 2 = generator loop test */
+  int action = 0;
 
   ui_state_t *ui = app_ui_lock();
-  ui->test.pressed_mask |= bit;
-  ui->test.press_count++;
-  ui->test.last_key = key;
-
   if (key == KEY_RUN) {
     /* RUN wires the generator to the probe input and checks every waveform. */
     if (ui->test.cal_state != TEST_CAL_RUN && !ui->test.loop.running) {
@@ -839,13 +824,84 @@ int app_test_key(int key)
   }
   app_ui_unlock();
 
-  app_ui_refresh();
+  return action;
+}
 
+static void test_key_execute(int action)
+{
   if (action == 1) {
     test_cal_run();
   } else if (action == 2) {
     test_loop_run();
   }
+}
+
+/* PRESS event: only button coverage.  The test itself is driven by the HOLD
+ * event the buttons task posts after KEY_HOLD_MS, so a tap never starts a
+ * capture sweep and the console is not blocked while the key is down. */
+int app_test_key(int key)
+{
+  if (!app_test_active()) {
+    return 0;
+  }
+
+  uint32_t bit = key_bit(key);
+  if (bit == 0u) {
+    return 0; /* PWR and long-press codes are not button coverage */
+  }
+
+  ui_state_t *ui = app_ui_lock();
+  ui->test.pressed_mask |= bit;
+  ui->test.press_count++;
+  ui->test.last_key = key;
+  app_ui_unlock();
+
+  app_ui_refresh();
+  return 1;
+}
+
+/* HOLD event: the button task saw RUN or OK stay down for KEY_HOLD_MS without
+ * being part of a MODE+OK chord.  Run the test that button guards.  Called
+ * from the console task (it is the only capture caller), so the test's own
+ * console output stays ordered. */
+int app_test_hold(int key)
+{
+  if (!app_test_active()) {
+    return 0;
+  }
+
+  int action = test_key_action(key);
+  if (action == 0) {
+    return 0;
+  }
+
+  uart_printf("\r\nHOLD %s -> %s\r\n> ", key_name(key),
+              action == 1 ? "probe calibration" : "loop test");
+  test_key_execute(action);
+  return 1;
+}
+
+/* Console injection (`test key <n>`): there is no physical pin to hold, so the
+ * injected press acts like a completed hold and starts the test immediately. */
+int app_test_key_inject(int key)
+{
+  if (!app_test_active()) {
+    return 0;
+  }
+
+  uint32_t bit = key_bit(key);
+  if (bit == 0u) {
+    return 0;
+  }
+
+  ui_state_t *ui = app_ui_lock();
+  ui->test.pressed_mask |= bit;
+  ui->test.press_count++;
+  ui->test.last_key = key;
+  app_ui_unlock();
+
+  app_ui_refresh();
+  test_key_execute(test_key_action(key));
   return 1;
 }
 
@@ -897,7 +953,7 @@ void app_test_report(void)
   if (loop_running) {
     uart_puts("loop test : running (generator -> probe input)\r\n");
   } else if (loop_done == 0u) {
-    uart_puts("loop test : not run - wire PA4 to the probe and press RUN\r\n");
+    uart_puts("loop test : not run - wire PA4 to the probe, hold RUN ~2 s\r\n");
   } else {
     uart_printf("loop test : %lu/%u waveforms PASS (last %lu counts p-p)\r\n",
                 (unsigned long)popcount_bits(loop_pass, TEST_LOOP_COUNT),
@@ -918,7 +974,7 @@ void app_test_report(void)
   switch (cal) {
   case TEST_CAL_IDLE:
     uart_printf("probe cal : idle, hook the probe to CAL (%lu mVpp) and "
-                "press OK\r\n", (unsigned long)ref_mv);
+                "hold OK ~2 s\r\n", (unsigned long)ref_mv);
     break;
   case TEST_CAL_RUN:
     uart_puts("probe cal : auto-ranging and measuring the CAL signal\r\n");
@@ -939,11 +995,12 @@ void app_test_report(void)
   }
   case TEST_CAL_FAIL:
     if (cal_err != 0) {
-      uart_printf("probe cal : FAIL, capture rc=%d - press OK to retry\r\n",
+      uart_printf("probe cal : FAIL, capture rc=%d - hold OK ~2 s to "
+                  "retry\r\n",
                   cal_err);
     } else {
-      uart_printf("probe cal : FAIL, %ld counts p-p at range %d - press OK "
-                  "to retry\r\n",
+      uart_printf("probe cal : FAIL, %ld counts p-p at range %d - hold OK "
+                  "~2 s to retry\r\n",
                   (long)c.pp_counts, c.range);
     }
     break;
@@ -1034,7 +1091,7 @@ void app_test_draw(const ui_state_t *ui)
   switch (state) {
   case TEST_CAL_IDLE:
     gui_text(8, 106, "Hook the probe to the CAL output.", value, bg, 1);
-    gui_text(8, 118, "Press OK: auto-range + measure.", value, bg, 1);
+    gui_text(8, 118, "Hold OK ~2 s to measure.", value, bg, 1);
     gui_printf(8, 130, label, bg, 1,
                "CAL signal: %lu mVpp  (test ref <mVpp> to change)",
                (unsigned long)t->ref_mv);
@@ -1068,7 +1125,7 @@ void app_test_draw(const ui_state_t *ui)
     }
     gui_text(8, 118, "Is the probe tip on the CAL output / hook?", value, bg,
              1);
-    gui_text(8, 130, "Press OK to try again.", accent, bg, 1);
+    gui_text(8, 130, "Hold OK ~2 s to retry.", accent, bg, 1);
     break;
   }
 
@@ -1082,7 +1139,7 @@ void app_test_draw(const ui_state_t *ui)
   if (t->loop.running) {
     gui_text(68, 146, "running...", accent, bg, 1);
   } else if (loop_done == 0u) {
-    gui_text(68, 146, "wire PA4 to probe, press RUN", label, bg, 1);
+    gui_text(68, 146, "wire PA4, hold RUN ~2 s", label, bg, 1);
   } else if (loop_ok == TEST_LOOP_COUNT) {
     gui_printf(68, 146, good, bg, 1, "PASS %lu/%u",
                (unsigned long)loop_ok, (unsigned)TEST_LOOP_COUNT);
@@ -1108,7 +1165,7 @@ void app_test_draw(const ui_state_t *ui)
 
   /* ---------------- footer ---------------- */
   gui_fill_rect(0, 208, 320, 32, 0x001F);
-  gui_text(8, 213, "RUN = loop test  OK = calibrate", value, 0x001F, 1);
+  gui_text(8, 213, "hold 2s: RUN=loop OK=cal", value, 0x001F, 1);
   gui_text(8, 224, "MODE+OK or 'test exit' = leave", 0xC618, 0x001F, 1);
   gui_printf(232, 213, accent, 0x001F, 1, "%lu frames",
              (unsigned long)ui->frames);

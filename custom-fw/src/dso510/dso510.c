@@ -35,6 +35,7 @@ void dso510_init(uint32_t uart_baud)
   uart1_init(uart_baud);
   spi3_init();
   keys_init();
+  power_key_init();
   backlight_init();
   buzzer_init();
   (void)lcd_init();
@@ -375,6 +376,55 @@ int keys_scan(void)
   return 0;
 }
 
+/* PWR (K1) shutdown interrupt.
+ *
+ * PD2 is also EXINT line 2 (IOMUX EXINT source 3 = port D).  Configure a
+ * falling edge (the key pulls the line low) and the NVIC line, but leave the
+ * EXINT disabled: power_key_arm() turns it on only after the pin has been
+ * seen released, so the press and the release bounce while powering the
+ * device on cannot immediately shut it down again. */
+void power_key_init(void)
+{
+  CRM_APB2EN |= CRM_APB2EN_IOMUX | CRM_APB2EN_GPIOD;
+
+  gpio_config(GPIOD, 1u << 2, GPIO_CFG_IN_PULL);
+  gpio_set(GPIOD, 1u << 2); /* pull-up, released = high */
+
+  IOMUX_EXINTC1 = (IOMUX_EXINTC1 & ~(0xFu << 8)) | (3u << 8); /* PD2 */
+  EXINT->polcfg1 &= ~(1u << 2); /* no rising edge */
+  EXINT->polcfg2 |= (1u << 2);  /* interrupt on the falling edge */
+  EXINT->intsts = (1u << 2);    /* drop anything latched so far */
+  EXINT->inten &= ~(1u << 2);   /* armed later, see power_key_arm() */
+
+  NVIC_IPR8 = 0x00;              /* no RTOS calls: highest priority */
+  NVIC_ICPR0 = (1u << 8);
+  NVIC_ISER0 = (1u << 8);
+}
+
+int power_key_arm(void)
+{
+  /* Safety: only arm when the mux really points at port D and the key is up.
+   * A wrong mux would leave EXINT2 on another (possibly floating) pin. */
+  if (((IOMUX_EXINTC1 >> 8) & 0xFu) != 3u || key_is_down(KEY_PWR)) {
+    return 0;
+  }
+
+  EXINT->intsts = (1u << 2);  /* forget edges seen while unarmed */
+  EXINT->inten |= (1u << 2);
+  return 1;
+}
+
+void power_key_debug(void)
+{
+  uart_printf("pwr key  : PD2=%d, EXINT2 %s, mux src %lu (want 3)\r\n",
+              key_is_down(KEY_PWR) ? 1 : 0,
+              (EXINT->inten & (1u << 2)) ? "armed" : "not armed",
+              (unsigned long)((IOMUX_EXINTC1 >> 8) & 0xFu));
+  uart_printf("           polcfg1=0x%08lX polcfg2=0x%08lX intsts=0x%08lX\r\n",
+              (unsigned long)EXINT->polcfg1, (unsigned long)EXINT->polcfg2,
+              (unsigned long)EXINT->intsts);
+}
+
 /* ------------------------------------------------------------------ */
 /* LCD on XMC bank 1                                                  */
 /* ------------------------------------------------------------------ */
@@ -664,7 +714,10 @@ const char *key_name(int code)
 /* ------------------------------------------------------------------ */
 /* Power off                                                          */
 /* ------------------------------------------------------------------ */
-void power_off(void)
+/* Release the power hold and park the CPU.  Only raw register writes, so the
+ * same code is safe from task context (`off`) and from the PWR EXINT handler
+ * (it must not take the SIGGEN mutex or call any kernel API). */
+static void power_off_hw(void)
 {
   /* The stock shutdown path turns the PWM off, then drives PD3 low and
    * halts.  PD3 is the power-hold / system-enable line: it is set high at
@@ -678,18 +731,34 @@ void power_off(void)
   lcd_cmd(0x28); /* display off */
   lcd_cmd(0x10); /* sleep in */
 
-  /* Stop the signal generator DMA/timer. */
-  siggen_stop();
+  /* Stop the signal generator DMA/timer directly.  siggen_stop() would take
+   * a mutex, which is not allowed here; the rail is about to go away. */
+  TMR6->ctrl1 &= ~1u;
+  DMA_CH(DMA2_BASE, 3)->ctrl = 0;
+  DAC->ctrl = 0;
 
   /* Release the power hold. */
   gpio_clear(GPIOD, 1u << 3);
 
   /* If the rail does not drop immediately, park the CPU. */
   SYST_CSR = 0;
-  __asm volatile("cpsid i");
-  while (1) {
+  __asm volatile("cpsid i" ::: "memory");
+  for (;;) {
     __asm volatile("wfi");
   }
+}
+
+/* PWR (PD2) falling edge: shut down before any task can be scheduled again. */
+void EXINT2_Handler(void)
+{
+  EXINT->inten &= ~(1u << 2); /* no re-entry while the switch bounces */
+  EXINT->intsts = (1u << 2);
+  power_off_hw();
+}
+
+void power_off(void)
+{
+  power_off_hw();
 }
 
 /* ------------------------------------------------------------------ */

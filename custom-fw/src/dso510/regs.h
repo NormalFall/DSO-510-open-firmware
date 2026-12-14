@@ -24,6 +24,7 @@
 #define NVIC_ISER1    (*(__IO uint32_t *)0xE000E104u)
 #define NVIC_ICER0    (*(__IO uint32_t *)0xE000E180u)
 #define NVIC_ICPR0    (*(__IO uint32_t *)0xE000E280u)
+#define NVIC_IPR8     (*(__IO uint8_t  *)0xE000E408u) /* IRQ 8 = EXINT2 */
 
 /* ------------------------------------------------------------------ */
 /* CRM - clock and reset management                                    */
@@ -113,6 +114,21 @@ typedef struct {
 #define GPIO_CFG_OUT_OD       0x5u  /* output, open-drain, 10 MHz */
 #define GPIO_CFG_AF_PP        0x9u  /* alternate function, push-pull, 10 MHz */
 #define GPIO_CFG_AF_OD        0xDu  /* alternate function, open-drain, 10 MHz */
+
+/* IOMUX external-interrupt line selector: 4 bits per line, 0=A .. 6=G. */
+#define IOMUX_EXINTC1  (*(__IO uint32_t *)0x40010008u) /* EXINT0..3 */
+
+/* EXINT - external interrupt lines 0..19 (APB2 0x40010400). */
+typedef struct {
+  __IO uint32_t inten;   /* 0x00 interrupt enable */
+  __IO uint32_t evten;   /* 0x04 event enable */
+  __IO uint32_t polcfg1; /* 0x08 rising edge */
+  __IO uint32_t polcfg2; /* 0x0C falling edge */
+  __IO uint32_t swtrg;   /* 0x10 software trigger */
+  __IO uint32_t intsts;  /* 0x14 pending, write 1 to clear */
+} EXINT_Type;
+
+#define EXINT ((EXINT_Type *)0x40010400u)
 
 /* ------------------------------------------------------------------ */
 /* USART1                                                             */

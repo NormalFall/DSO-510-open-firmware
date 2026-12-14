@@ -33,6 +33,7 @@
 /* Task priorities (higher number = higher priority). */
 #define APP_PRIO_CONSOLE 4
 #define APP_PRIO_SCOPE   3
+#define APP_PRIO_BUTTONS 2
 #define APP_PRIO_HOUSE   2
 #define APP_PRIO_SIGGEN  2
 #define APP_PRIO_GUI     1
@@ -40,6 +41,7 @@
 /* Stack sizes in words (4 bytes each). */
 #define APP_STACK_CONSOLE 768
 #define APP_STACK_SCOPE   512
+#define APP_STACK_BUTTONS 256
 #define APP_STACK_HOUSE   320
 #define APP_STACK_SIGGEN  320
 #define APP_STACK_GUI     512
@@ -135,17 +137,30 @@ typedef struct {
   test_state_t test;
 } ui_state_t;
 
-/* Key / housekeeping events posted to the console task. */
+/* Button events produced by the `buttons` task and consumed by the console
+ * task (the only console writer).  The queue is the single input path: the
+ * console never scans the pins or measures a hold itself.  PWR is not here:
+ * PD2 is an EXINT2 falling edge that shuts the board down directly (see
+ * power_key_init()/EXINT2_Handler()), so no event can be delayed. */
 typedef enum {
-  KEY_EVENT_PRESS = 0,
-  KEY_EVENT_LONG_PRESS = 1,
-  KEY_EVENT_POWER_OFF = 2,
+  KEY_EVENT_PRESS = 0,     /* debounced press edge */
+  KEY_EVENT_RELEASE = 1,   /* debounced release edge */
+  KEY_EVENT_HOLD = 2,      /* held for KEY_HOLD_MS (posted once) */
+  KEY_EVENT_LONG_PRESS = 3,/* held for KEY_LONG_MS (posted once) */
+  KEY_EVENT_CHORD = 4,     /* MODE+OK went down together (posted once) */
 } key_event_kind_t;
 
 typedef struct {
   key_event_kind_t kind;
-  int key;
+  int key;       /* key code for PRESS/RELEASE/HOLD/LONG_PRESS */
+  uint32_t t_ms; /* millis() when the buttons task produced the event */
 } key_event_t;
+
+/* Buttons task cadence and hold thresholds.  HOLD is the deliberate hold the
+ * test page uses to start a test; LONG_PRESS is the 3 s reset escape. */
+#define KEY_SCAN_MS  10u
+#define KEY_HOLD_MS  2000u
+#define KEY_LONG_MS  3000u
 
 /* ------------------------------------------------------------------ */
 /* Task setup                                                         */
@@ -154,6 +169,7 @@ void app_ui_init(void);   /* mutex + key queue, call before task creation */
 
 void app_console_task(void *arg);
 void app_scope_task(void *arg);
+void app_buttons_task(void *arg);
 void app_house_task(void *arg);
 void app_siggen_task(void *arg);
 void app_gui_task(void *arg);
@@ -167,6 +183,7 @@ void app_ui_refresh(void);      /* redraw "now" */
 void app_ui_reinit_lcd(void);   /* lcd_init() + gui_init() + redraw */
 
 int app_key_receive(key_event_t *event);   /* non-blocking, 1 = got one */
+void app_key_flush(void);                  /* drop all queued button events */
 
 int app_scope_capture(uint32_t count, uint32_t rate, uint32_t timeout_ms);
 void app_scope_view(scope_view_t *out);
@@ -176,8 +193,9 @@ void app_scope_print_csv(void);
 void app_test_enter(void);              /* show the test page */
 void app_test_exit(void);               /* back to the status page */
 int app_test_active(void);              /* 1 while the test page is shown */
-int app_test_key(int key);              /* consume a key press, 1 = used */
-int app_test_screen_chord(int key);     /* 1 = MODE+OK page toggle */
+int app_test_key(int key);              /* press: button coverage only */
+int app_test_hold(int key);             /* held RUN/OK: run its test */
+int app_test_key_inject(int key);       /* console injection: act at once */
 void app_test_reset(void);              /* clear buttons + calibration */
 void app_test_start_cal(void);          /* (re)arm the calibration wizard */
 void app_test_set_ref(uint32_t mv);     /* set/read the reference voltage */

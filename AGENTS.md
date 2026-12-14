@@ -109,8 +109,9 @@ Behavioural statements only - no sizes, no hashes:
   when the probe is on the CAL output.
 - The interactive `test` page renders (header `DSO-510 TEST`), the 4x2 button
   grid (RUN..LEFT; PWR is excluded because it powers the device off) lights up
-  as presses arrive, the probe-calibration wizard advances on
-  OK and reports FAIL/PASS from real captures, and both `test exit` and the
+  as presses arrive, the probe-calibration wizard starts on a HOLD event
+  (OK held for `KEY_HOLD_MS`, 2 s; a tap only counts for button coverage)
+  and reports FAIL/PASS from real captures, and both `test exit` and the
   physical MODE+OK chord return to the status page unchanged.  `shot` +
   `tools/screenshot.py` reproduce both pages pixel-exactly, which is how the
   layout was checked without a camera.
@@ -185,6 +186,29 @@ Behavioural statements only - no sizes, no hashes:
   /`siggen_set_duty()` (safe from any task, its own mutex, never the ui lock).
   `siggen_debug_dump()`/`siggen_rate_test()` print, so the console task is
   their only caller.
+- The `buttons` task (`src/page/app_debug.c`) is the only pin poller that
+  produces input events: every 10 ms it calls `keys_scan()` for debounced
+  press edges and reads the raw pins (`key_is_down()`) for releases, holds
+  and the long press, and posts
+  `key_event_t` events to one queue (`app_key_receive()`).  Event kinds:
+  PRESS, RELEASE, HOLD (`KEY_HOLD_MS`, 2 s), LONG_PRESS (`KEY_LONG_MS`,
+  3 s) and CHORD (MODE+OK went down together).  HOLD and LONG_PRESS are
+  suppressed while the MODE+OK chord is down.  The console task is the only
+  consumer: it owns the policy (page toggle, reset, test start) and all
+  console output.  Do not scan the pins from the console, the GUI or the test
+  page again - add an event instead.  Raw state stays readable through
+  `key_is_down()` (GUI, `keys`, `selftest`) and `app_key_flush()` empties the
+  queue between tests (`keys flush`, `test reset`, page switches).
+- **PWR (K1/PD2) is not an event.**  The pin is EXINT2 (IOMUX EXINT source 3
+  = port D, falling edge, NVIC IRQ 8 at priority 0).  `power_key_init()` sets
+  it up but leaves the line disabled; the `buttons` task calls
+  `power_key_arm()` only after the pin has been seen released for 20 ms, so
+  the press and release bounce while powering on cannot shut the board down
+  again.  `EXINT2_Handler()` does the shutdown directly and must stay
+  ISR-safe: `power_off_hw()` uses raw register writes only (no
+  `siggen_stop()` mutex, no console output, no kernel calls), then drives
+  PD3 low and parks the CPU.  `power_off()` (the `off` command) uses the same
+  path.  Do not post a power-off key event - it could be delayed by a test.
 - The `house` task owns ADC1 (battery divider on PC3) and calls
   `battery_poll(millis())`; the battery service (`src/dso510/battery.c`) keeps
   the 1 s cadence and publishes a snapshot.  Do not call `battery_read()` from
@@ -215,18 +239,28 @@ Behavioural statements only - no sizes, no hashes:
 - The button-coverage test covers keys 2..9 only (`TEST_KEY_MASK` 0x03FC);
   PWR is excluded because pressing it powers the device off, so it can never
   be part of a coverage pass.
-- MODE+OK (keys 5+8) toggles the status and test pages.  The chord is decided
-  in the console task by `app_test_screen_chord()`, which checks the *other*
-  key's pin when a press event arrives (so both press orders work and no event
-  is pulled back out of the queue).  The house task must skip the 3 s
-  long-press reset while both are down, otherwise holding the chord reboots
-  the device.
+- MODE+OK (keys 5+8) toggles the status and test pages.  The buttons task
+  posts one CHORD event when both are down (either press order works) and
+  suppresses HOLD/LONG_PRESS for that pair, so holding the chord never starts
+  a test or resets the device.  The console handles the CHORD event and the
+  page switch flushes the event queue.
 - The test page (`src/page/app_test.c`) is driven by the console task only:
-  `app_test_key()` is called from the key-event loop, and its calibration
-  captures go through `app_scope_capture()` so the `scope` task stays the only
-  owner of TMR4/DMA1.  `app_test_draw()` is called from the `gui` task only.
-  Do not call `dso510_scope_capture()` directly from the test code, and do not
-  run a capture while holding the ui mutex (the GUI would freeze).
+  `app_test_key()` is called for PRESS (button coverage only) and
+  `app_test_hold()` for the HOLD event of RUN/OK (it runs the calibration or
+  the loop test), and its captures go through `app_scope_capture()` so the
+  `scope` task stays the only owner of TMR4/DMA1.  `app_test_draw()` is called
+  from the `gui` task only.  Do not call `dso510_scope_capture()` directly from
+  the test code, and do not run a capture while holding the ui mutex (the GUI
+  would freeze).
+- A HOLD event starts the test **while the key is still down**; the buttons
+  task posts it once per press, so holding longer does not repeat it.  The
+  action is evaluated with `test_key_action()` at HOLD time (a test that is
+  already running is skipped) and executed by `test_key_execute()`.  On the
+  test page the console ignores LONG_PRESS: that page exercises the buttons,
+  so the 3 s reset escape is parked there (`iap hold`, the other pages and PWR
+  still work).  `test key <n>` cannot hold a physical pin, so
+  `app_test_key_inject()` behaves like a completed hold and starts the test
+  immediately - that is what keeps `test key 2` scriptable.
 - The test page has three sections: button coverage, the probe calibration
   (OK) and the generator **loop test** (RUN).  The loop test drives
   `siggen_*` for the eight waveforms, captures each one through
@@ -375,6 +409,9 @@ hard that the power button does not respond; then disconnect battery/USB).
 - Keys: K1 PD2 (PWR), K2 PC9 (RUN), K3 PC7 (UP), K4 PC8 (DOWN),
   K5 PC6 (MODE), K6 PD13 (AUTO), K7 PB15 (RIGHT), K8 PB14 (OK),
   K9 PB13 (LEFT).  Codes 1..9; long press 0x0A..0x0E.
+  **K1/PD2 is EXINT2** (IOMUX EXINTC1 bits 11:8 = 3, falling edge, NVIC
+  IRQ 8) and shuts the board down from the interrupt, not through the key
+  event queue.  The other keys are normal scanned GPIOs.
   `PWR` (the small black notch at the bottom left of the screen) and
   `RUN`/`UP`/`DOWN`/`MODE`/`AUTO` are front-panel buttons; `LEFT`,
   `RIGHT` and `OK` are the three-way wheel on the top edge (turn left, turn
@@ -406,7 +443,9 @@ hard that the power button does not respond; then disconnect battery/USB).
   `battery_charging()` in `src/dso510/battery.c`.  Measured on hardware: low
   while the charger IC is charging, high once the pack is full even with USB
   still attached - so it is a "charging" status, not raw VBUS presence.
-- Power hold: PD3 (driven low by `power_off()`).
+- Power hold: PD3 (driven low by `power_off()`); PWR/PD2 EXINT2 calls the
+  same `power_off_hw()` from the interrupt.  The EXINT line is released by
+  `power_key_arm()` only after the pin has been seen high for 20 ms.
 
 ## Bootloader facts (from `firmware/dumps/bootloader.bin`)
 
@@ -455,8 +494,9 @@ custom-fw/
     update.h/.c                W25Q staging + CRC32 + RAM programmer
   src/page/                    pages + shared UI state
     dso510_rtos.h              RTOS task layout, ui_state_t, page APIs
-    app_debug.c                console/scope/house/siggen/GUI task bodies,
-                               ui_state_t, status page
+    app_debug.c                console/scope/buttons/house/siggen/GUI task
+                               bodies, button event queue, ui_state_t, status
+                               page
     app_test.c                 interactive test page: button coverage and
                                the probe-calibration measurement
   include/                     kernel/USB configuration headers
@@ -482,7 +522,8 @@ Task layout (see `src/page/dso510_rtos.h`):
 ```text
 console  prio 4  3 KiB    USB/USART console, updater loop (only console writer)
 scope    prio 3  2 KiB    owns TMR4 + DMA1 C7, queue-driven captures
-house    prio 2  1.25 KiB 10 ms keys, long press, 1 s battery sample (ADC1)
+buttons  prio 2  1 KiB    10 ms key scan -> press/release/hold/long/chord queue
+house    prio 2  1.25 KiB 1 s battery sample (ADC1)
 siggen   prio 2  1 KiB    supervises DAC1/TMR6/DMA2 C3, software fallback
 gui      prio 1  2 KiB    framebuffer redraw on notify or 1 s timeout
 IDLE     prio 0  0.75 KiB wfi
@@ -511,7 +552,8 @@ Agent-relevant commands:
 
 ```text
 info        uptime, DMA state, heap free/min-ever
-tasks       6 tasks + state/prio/stack high-water marks
+tasks       7 tasks + state/prio/stack high-water marks
+keys [flush]  raw pin state of each button / drop queued button events
 flash       W25Q64 JEDEC/MID (must be EF4017/EF16)
 selftest    clock / SPI flash / battery / scope / DAC-DMA checks (probes the
             generator path and restores its on/off state)

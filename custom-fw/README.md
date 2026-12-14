@@ -44,7 +44,8 @@ there still prints on both consoles.
 | --- | --- | --- | --- |
 | `console` | 4 | 3 KiB | USB CDC + USART1 command line, **only** writer to the consoles, in-app updater loop |
 | `scope` | 3 | 2 KiB | owns TMR4 + DMA1 C7, captures on request, publishes the trace |
-| `house` | 2 | 1.25 KiB | 10 ms key scan, long-press reset, 1 s battery sample (owns ADC1) |
+| `buttons` | 2 | 1 KiB | 10 ms key scan; posts press/release/hold/long-press/chord events (PWR is EXINT2) |
+| `house` | 2 | 1.25 KiB | 1 s battery sample (owns ADC1) |
 | `siggen` | 2 | 1 KiB | supervises DAC1/TMR6/DMA2 C3 when it is running, software fallback if the DMA dies |
 | `gui`  | 1 | 2 KiB | 320x240 framebuffer redraw (notification or 1 s timeout) |
 | `IDLE` | 0 | 0.75 KiB | `wfi` |
@@ -199,8 +200,8 @@ Board/library layer (`src/dso510/`, headers next to their sources):
 Pages and shared UI state (`src/page/`, headers next to their sources):
 
 - `src/page/dso510_rtos.h` — task layout, `ui_state_t`, page APIs
-- `src/page/app_debug.c` — console/scope/house/siggen/GUI tasks, `ui_state_t`,
-  status page
+- `src/page/app_debug.c` — console/scope/buttons/house/siggen/GUI tasks, the
+  button event queue, `ui_state_t`, status page
 - `src/page/app_test.c` — interactive test page: button coverage + probe
   calibration
 
@@ -413,16 +414,22 @@ Buttons           4x2 grid of RUN UP DOWN MODE / AUTO RIGHT OK LEFT.  PWR is
                   left out on purpose: pressing it powers the device off.  A
                   button is green once it has been seen, and its frame lights
                   up while it is held.  "8/8" means every test button reached
-                  the key queue through the house task.
-Probe calibration Hook the probe to the CAL output and press OK.  One press
+                  the event queue through the `buttons` task.
+Probe calibration Hook the probe to the CAL output and **hold OK for ~2 s**.
+                  A short tap only marks the button as seen.  The buttons task
+                  posts one HOLD event when the key has been down for
+                  `KEY_HOLD_MS`, and the page runs the test from that event
+                  (once per press, so holding longer does not repeat it).  The
+                  measurement
                   sweeps the ten front-end range codes, keeps the most
                   sensitive range that still has headroom to the ADC rails,
                   measures the peak-to-peak count of the calibration signal
                   and reports the probe-referred gain and the full scale at
                   that range.
 Loop test         Wire the generator output (PA4) into the probe input and
-                  press RUN.  For each of the eight waveforms the page
-                  programs the generator at 1 kHz / 2900 mVpp, captures the
+                  **hold RUN the same way**.  For each of the eight waveforms
+                  the page programs the generator at 1 kHz / 2900 mVpp,
+                  captures the
                   result through the scope path and checks every shape number
                   against that waveform's own window in `s_loop_cases`:
                   peak-to-peak amplitude, duty (square/sink are checked
@@ -450,8 +457,10 @@ test cal             re-arm the wizard ("hook the probe to CAL")
 test report          print the button, loop-test and calibration results
 test ref [mVpp]      amplitude of the CAL signal (default 3000 mVpp); a done
                      calibration is invalidated when it changes
-test key <n>         inject a button press (2..9) through the same path as
-                     the house task (scripted testing, no hands required)
+test key <n>         inject a button press (2..9) through the test-page path
+                     (scripted testing, no hands required).  An injected
+                     RUN/OK has no pin to hold, so it acts as a completed
+                     hold and starts the test immediately.
 ```
 
 Where the calibration lives: it is **board-level state**, not part of the UI.
@@ -543,10 +552,16 @@ updater/housekeeping code keeps using the numeric codes internally.
 ## Power off
 
 Press **PWR** (K1, the small black notch at the bottom left of the screen,
-PD2) once.  The firmware turns off the PWM
-outputs, blanks the LCD, stops the DAC, and drives **PD3** low.  PD3 is the
-power-hold / system-enable line: the stock `shutdown_or_poweroff()` at
-`0x0801B806` clears it and then halts.
+PD2) once.  PD2 is wired as **EXINT2** (falling edge, NVIC IRQ 8, priority
+0), so the shutdown runs from the interrupt handler, not from a task: it
+turns off the PWM outputs, blanks the LCD, stops the DAC, and drives **PD3**
+low within microseconds.  PD3 is the power-hold / system-enable line: the
+stock `shutdown_or_poweroff()` at `0x0801B806` clears it and then halts.
+
+The EXINT line is armed by the `buttons` task only after the pin has been
+seen released for 20 ms, so holding PWR while powering the unit on does not
+immediately power it off again.  The console `off` command uses the same
+register-only shutdown path.
 
 If the unit does not actually lose power, PD3 is not the latch on your board;
 use the hardware power button long-press or disconnect the battery.
@@ -658,7 +673,8 @@ help        command list
 info        uptime, last key, charger, battery, DMA, heap state
 tasks       FreeRTOS task table (state/prio/stack high-water)
 flash       read W25Q64 JEDEC/MID
-keys        raw state of each button (PWR..LEFT)
+keys        raw state of each button (PWR..LEFT), read straight from the pins
+keys flush  drop queued button events (press/release/hold/long/chord)
 lcd         re-init LCD and redraw the status page
 update      stage and program a new app image (used by tools/update.py)
 sine on     start the generator (alias for 'siggen sine')
@@ -688,8 +704,10 @@ locktest    PD13 GPIO write-protect diagnostic
 `iap hold` drops the USB D+ pull-up, resets, and expects you to hold **OK** so
 the bootloader stays in IAP.  Holding any key except K1 for 3 seconds also
 resets the MCU (the key task posts an event and the console task performs the
-reset); hold OK through that reset to land in IAP.  The one exception is
-MODE+OK, which is the status/test page toggle and therefore never resets.
+reset); hold OK through that reset to land in IAP.  Two exceptions never
+reset: MODE+OK, which is the status/test page toggle, and any key on the test
+page, which exists to exercise the buttons and holds RUN/OK to start a test -
+use `iap hold` (or leave the page) to reset from there.
 
 ## LCD note
 
