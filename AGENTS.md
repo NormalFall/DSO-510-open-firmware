@@ -311,8 +311,8 @@ hard that the power button does not respond; then disconnect battery/USB).
   `pack_mV - BATTERY_CHARGER_OFFSET_MV` (100 mV, measured).  The rest of the
   reader is verified on hardware: stable to ±1 count, one fresh sample per
   second.
-- Buzzer: TMR11 CH1 (PB9).  Stock default is silent; `backlight_init()` sets
-  `TMR11->C1DT = 0`.
+- Buzzer: TMR11 CH1 (PB9), owned by `src/dso510/buzzer.c`.  Stock default is
+  silent; `buzzer_init()` sets `TMR11->C1DT = 0`, `buzzer_beep()` pulses it.
 - Charger/USB detect: PA8, **active low** (`GPIOA.IDT bit 8 == 0`), read by
   `battery_charging()` in `src/dso510/battery.c`.  Measured on hardware: low
   while the charger IC is charging, high once the pack is full even with USB
@@ -349,7 +349,9 @@ custom-fw/
     dso510.h                   public board API
     regs.h                     minimal AT32 register map
     dso510.c                   clocks, GPIO, UART, SPI3/W25Q, LCD, keys, DAC,
-                               buzzer, power, front end, internal flash, reset
+                               power, front end, internal flash, reset
+    buzzer.h/.c                buzzer (board level): TMR11 CH1 on PB9,
+                               silent at boot, on/off/beep + the 2 kHz tone
     battery.h/.c               battery service (board level): ADC1 channel 13
                                sampling, pack mV, capacity table + charger
                                offset, PA8 charger detect, 1 s snapshot

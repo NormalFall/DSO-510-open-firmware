@@ -72,6 +72,8 @@
 #define CRM_APB2EN_GPIOE     (1u << 6)
 #define CRM_APB2EN_ADC1      (1u << 9)
 #define CRM_APB2EN_USART1    (1u << 14)
+#define CRM_APB2EN_TMR9      (1u << 19)
+#define CRM_APB2EN_TMR11     (1u << 21)
 
 #define CRM_APB1EN_TMR6      (1u << 4)
 #define CRM_APB1EN_SPI3      (1u << 15)

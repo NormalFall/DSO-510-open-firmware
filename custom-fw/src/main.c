@@ -23,6 +23,7 @@
 #include "regs.h"
 #include "dso510.h"
 #include "battery.h"
+#include "buzzer.h"
 #include "dso510_rtos.h"
 #include "usb_serial.h"
 #include "update.h"
@@ -714,6 +715,7 @@ int main(void)
   keys_init();
 
   backlight_init();
+  buzzer_init();
   uart_puts("LCD init...\r\n");
   (void)lcd_init();
   gui_init();

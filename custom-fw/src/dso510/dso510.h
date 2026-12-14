@@ -55,8 +55,7 @@ void lcd_color_bars(void);
 void lcd_text_status(int dma_ok, int charger, int key);
 
 void backlight_init(void);
-void buzzer_off(void);
-void buzzer_beep(uint32_t ms);
+/* The buzzer (TMR11 CH1 on PB9) lives in buzzer.h/buzzer.c. */
 void power_off(void);
 void system_reset(void);
 void clock_to_hick(void);

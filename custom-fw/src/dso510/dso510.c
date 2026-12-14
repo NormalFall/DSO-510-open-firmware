@@ -15,6 +15,7 @@
 #include "regs.h"
 #include "dso510.h"
 #include "battery.h"
+#include "buzzer.h"
 #include "usb_serial.h"
 
 #include <stdarg.h>
@@ -34,6 +35,7 @@ void dso510_init(uint32_t uart_baud)
   spi3_init();
   keys_init();
   backlight_init();
+  buzzer_init();
   (void)lcd_init();
   dac_init();
   dac_start();
@@ -553,15 +555,14 @@ void lcd_text_status(int dma_ok, int charger, int key)
 
 /* ------------------------------------------------------------------ */
 /* Backlight / PWM outputs (best-effort copy of FUN_08019F38)         */
+/* The buzzer (TMR11 CH1 on PB9) lives in buzzer.c.                    */
 /* ------------------------------------------------------------------ */
 void backlight_init(void)
 {
-  CRM_APB2EN |= CRM_APB2EN_GPIOA | CRM_APB2EN_GPIOB |
-                (1u << 19) | (1u << 21); /* TMR9, TMR11 */
+  CRM_APB2EN |= CRM_APB2EN_GPIOA | CRM_APB2EN_TMR9;
   CRM_APB1EN |= (1u << 8);               /* TMR14 */
 
   gpio_config(GPIOA, (1u << 2) | (1u << 3) | (1u << 7), GPIO_CFG_AF_PP);
-  gpio_config(GPIOB, 1u << 9, GPIO_CFG_AF_PP);
 
   /* TMR9 CH1/CH2: ~1 kHz PWM, 50% duty. */
   TMR9->c1dt = 50;
@@ -575,18 +576,6 @@ void backlight_init(void)
   TMR9->brk |= 0x8000u;
   TMR9->ctrl1 = (TMR9->ctrl1 & ~0x70u) | 1u;
 
-  /* TMR11 CH1 (PB9) is the buzzer.  The stock app leaves C1DT at 0 and
-   * only pulses it for key beeps, so keep it silent by default. */
-  TMR11->c1dt = 0;
-  TMR11->div = 1199; /* 240 MHz / 200 kHz - 1 */
-  TMR11->pr = 99;
-  TMR11->swevt = 1;
-  TMR11->ctrl2 = (TMR11->ctrl2 & ~0x100u) | 0x100u;
-  TMR11->cm1 |= 0x70u;
-  TMR11->cctrl |= 3u;
-  TMR11->brk |= 0x8000u;
-  TMR11->ctrl1 = (TMR11->ctrl1 & ~0x70u) | 1u;
-
   /* TMR14 CH1 (PA7): ~58.6 kHz, ~50% duty (stock app uses 0x834). */
   TMR14->c1dt = 0x800;
   TMR14->div = 0;
@@ -597,21 +586,6 @@ void backlight_init(void)
   TMR14->cctrl |= 3u;
   TMR14->brk |= 0x8000u;
   TMR14->ctrl1 = (TMR14->ctrl1 & ~0x70u) | 1u;
-}
-
-void buzzer_off(void)
-{
-  TMR11->c1dt = 0;
-}
-
-void buzzer_beep(uint32_t ms)
-{
-  if (ms == 0u) {
-    return;
-  }
-  TMR11->c1dt = 50;
-  delay_ms(ms);
-  TMR11->c1dt = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -697,7 +671,7 @@ void power_off(void)
    * boot and cleared by shutdown_or_poweroff() at 0x0801B806. */
   TMR9->c1dt = 0;
   TMR9->c2dt = 0;
-  TMR11->c1dt = 0;
+  buzzer_off();
   TMR14->c1dt = 0;
 
   /* Blank the panel before releasing the rail (harmless if power drops). */

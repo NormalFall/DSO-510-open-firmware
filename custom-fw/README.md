@@ -25,12 +25,12 @@ oscilloscope application.  It exercises the hardware map recovered in
 | Debug console | USB CDC-ACM (`/dev/ttyACM0`, 115200 8N1) and USART1 PA9/PA10 |
 | SPI flash | W25Q64 on SPI3 (PC10/11/12, CS PD12), reads JEDEC + MID |
 | LCD | ST7789-class 320x240 panel through XMC bank1; text UI + waveform preview |
-| Backlight / PWM | best-effort copy of `FUN_08019F38` (TMR9 CH1/CH2, TMR11 CH1, TMR14 CH1) |
+| Backlight / PWM | best-effort copy of `FUN_08019F38` (TMR9 CH1/CH2, TMR14 CH1) |
 | Keys | 9 keys: front panel `PWR`/`RUN`/`UP`/`DOWN`/`MODE`/`AUTO` plus the top wheel `LEFT`/`RIGHT`/`OK`, on PB13/14/15, PC6/7/8/9, PD2/PD13 |
 | Signal generator | DAC1 on PA4, TMR6 + DMA2 channel 3, 1 kHz sine |
 | Power | charger/USB detect on PA8; K1 (PD2) powers the unit off by driving PD3 low |
 | Scope | external ADC bus PB0–PB7, PB8 = TMR4_CH3 clock, DMA1 C7, software trigger |
-| Buzzer | TMR11 CH1 (PB9), silent by default; `buzzer off` / `buzzer_beep()` |
+| Buzzer | TMR11 CH1 (PB9), silent by default; `buzzer_init()` / `buzzer_beep()` |
 
 ## RTOS architecture
 
@@ -183,6 +183,7 @@ Board/library layer (`src/dso510/`, headers next to their sources):
 
 - `src/dso510/dso510.c` — clock, GPIO, UART, SPI flash, LCD, keys, DAC, PWM,
   power, analog front end
+- `src/dso510/buzzer.c` — buzzer on TMR11 CH1 (PB9): tone setup, on/off/beep
 - `src/dso510/scope.c` — external ADC/oscilloscope capture
 - `src/dso510/gui.c` + `src/dso510/font5x7.c` — 320x240 framebuffer,
   text, bars, plots
@@ -247,7 +248,7 @@ Key API groups:
 | LCD | `lcd_init`, `lcd_fill`, `lcd_color_bars`, `lcd_text_status` |
 | keys | `keys_init`, `keys_scan`, `key_is_down` |
 | DAC | `dac_init`, `dac_start`, `dac_stop`, `dac_dma_running` |
-| buzzer | `buzzer_off`, `buzzer_beep(ms)` |
+| buzzer | `buzzer_init`, `buzzer_on`, `buzzer_off`, `buzzer_beep(ms)`, `buzzer_is_on` |
 | scope | `dso510_scope_init`, `dso510_scope_capture`, `dso510_scope_find_trigger`, `dso510_scope_print_csv` |
 | calibration | `dso510_cal_init`, `dso510_cal_get`, `dso510_cal_set`, `dso510_cal_clear`, `dso510_cal_valid`, `dso510_cal_apply` |
 | front end | `frontend_init`, `frontend_set_range`, `frontend_range`, `frontend_saved_range` |

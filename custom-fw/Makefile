@@ -16,7 +16,7 @@ TARGET  := $(BUILD)/dso510-custom
 # application layer (tasks, console, test page) and the kernel glue stay in src/.
 DSO_SRCS := src/dso510/dso510.c src/dso510/scope.c src/dso510/gui.c \
             src/dso510/font5x7.c src/dso510/update.c src/dso510/cal.c \
-            src/dso510/battery.c
+            src/dso510/battery.c src/dso510/buzzer.c
 # Pages / shared UI state live in src/page/ (task bodies + page modules).
 PAGE_SRCS := src/page/app_debug.c src/page/app_test.c
 SRCS    := src/reset.S src/startup.c src/rtos_time.c src/usb_serial.c \
