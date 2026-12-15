@@ -15,6 +15,11 @@ Then, on the USB console, in this order:
 3. `info` - `dma: off` after boot, `running` after `siggen sine`; heap free.
 4. `battery`, `dacrate` (~100 kHz), `tasks` (7 tasks, high-water marks > 0).
 5. `siggen` (state), `siggen sine`, `scope 512 100000`, `siggen off`.
+   With `scope live` on (default, 15 Hz) the status page tracks the probe on
+   its own: `scope live` reports a growing capture count and `last rc=0`, the
+   plot follows `siggen sine`/`siggen off` within a second, and `info` shows
+   the redraw cost (`redraw: ... 10 ms avg`).  The plot has a fixed vertical
+   range (`0..255 cnt` uncalibrated), so an idle input is a flat line.
 6. `test` - press the eight test buttons; `test key 8`; `test report`.
 7. `frontend 0`, `coupling ac`, `test exit`, `help`.
 

@@ -6,15 +6,17 @@
  *   console  (prio 4)  USB CDC + USART1 command line, owns all console output
  *                      and the in-app updater loop
  *   scope    (prio 3)  owns TMR4/DMA1 channel 7 and the ADC sample buffer;
- *                      captures are requested over a queue
+ *                      captures are requested over a queue, and it also
+ *                      captures on its own for the status-page preview
+ *                      (app_scope_live_set)
  *   input    (prio 2)  key scan + debounce -> PRESS/RELEASE/CHORD events
  *                      (src/input/input.c; prio/stack in input.h)
  *   house    (prio 2)  1 s battery sample (owns ADC1)
  *   siggen   (prio 2)  supervises the DAC1/TMR6/DMA2 C3 signal generator
  *                      (src/dso510/siggen.c): confirms the DMA moves samples
  *                      and falls back to software stepping when it does not
- *   gui      (prio 1)  redraws the 320x240 framebuffer on notification or
- *                      once per second
+ *   gui      (prio 1)  redraws the 320x240 framebuffer on notification (a
+ *                      scope capture, a key, ...) or once per second
  *
  * Shared state (what the GUI shows, the latest capture) lives in one
  * ui_state_t guarded by a mutex, so the GUI task can draw a consistent
@@ -59,8 +61,13 @@ typedef struct {
   uint32_t count;
   uint32_t rate;
   uint32_t trigger;
-  int16_t min;
+  int16_t min;   /* actual extremes of this capture (status page readout) */
   int16_t max;
+  /* Full-scale span of `data` in its own unit: 255 counts uncalibrated,
+   * `dso510_cal_t.full_scale_mv` in mV.  The plot uses it as its fixed
+   * vertical range - it does not rescale to min/max, so a small signal stays
+   * small on screen and the trace does not pump between captures. */
+  int16_t span;
   int mv;      /* 1 = samples are mV, 0 = raw ADC counts */
   int valid;
 } scope_view_t;
@@ -211,7 +218,30 @@ void app_ui_reinit_lcd(void);   /* lcd_init() + gui_init() + redraw */
 
 int app_scope_capture(uint32_t count, uint32_t rate, uint32_t timeout_ms);
 void app_scope_view(scope_view_t *out);
-void app_scope_print_csv(void);
+void app_scope_print_csv(const scope_view_t *view);
+
+/* Status-page live preview.  With a non-zero refresh rate the scope task
+ * captures on its own while the status page is visible, so the waveform and
+ * the scope numbers keep updating without a `scope` command.  It is off on
+ * the test pages (they need the ADC for their own captures) and for a moment
+ * after an explicit capture request.  The preview re-uses the count/rate of
+ * the last explicit request - 512 samples at 100 kHz until one changes it.
+ * Range: 1..APP_SCOPE_LIVE_MAX_HZ Hz, 0 = off.  The ceiling is a full redraw
+ * per capture (see the redraw timing in `info`). */
+#define APP_SCOPE_LIVE_DEFAULT_HZ 15u
+#define APP_SCOPE_LIVE_MAX_HZ     30u
+void app_scope_live_set(uint32_t hz);   /* 0 = off, clamped to the range */
+uint32_t app_scope_live_hz(void);
+
+/* Redraw cost, for `info`: a live update is one full page draw + framebuffer
+ * flush, so these bound the preview rate.  Milliseconds, 1 ms resolution. */
+uint32_t app_gui_redraw_avg_ms(void);
+uint32_t app_gui_redraw_max_ms(void);
+/* Preview diagnostics: captures done by the preview, and the return code of
+ * the last one (a failed capture publishes nothing, so the page keeps the
+ * previous view). */
+uint32_t app_scope_live_captures(void);
+int app_scope_live_last_rc(void);
 
 /* Interactive test screen (`test` console command). */
 void app_test_enter(void);              /* show the test page */

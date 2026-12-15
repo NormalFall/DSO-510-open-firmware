@@ -377,7 +377,9 @@ The demo's on-screen page shows:
 - battery capacity (%), pack voltage
 - DAC/DMA state
 - scope rate, sample count, min/max and trigger index
-- a live waveform preview of the last capture
+- a continuously updated waveform preview on a fixed vertical scale (the
+  scope task captures on its own while this page is visible; `scope live off`
+  freezes it on the last capture)
 
 `lcd` on the serial console re-initialises the panel and redraws this page.
 
@@ -404,9 +406,32 @@ Console commands:
 scope 512 100000     capture 512 samples at 100 kHz, print CSV
 scope 1024 10000     capture 1k samples at 10 kHz
 scope                defaults to 512 samples at 100 kHz
+scope live           status-page preview state (on, 15 Hz, capture count)
+scope live off       stop the preview, keep the last capture on screen
+scope live 20        preview at 20 Hz (1..30, ~26 Hz is the ceiling)
 selftest             run clock/flash/keys/battery/scope/DAC checks
 test                 switch the LCD to the interactive test page
 ```
+
+While the status page is the visible one, the `scope` task captures on its own
+(`app_scope_live_set()`, `APP_SCOPE_LIVE_DEFAULT_HZ` = 15 Hz) and publishes the
+result, so the waveform and the numbers around it track the probe without a
+command.  The preview uses the count/rate of the last capture request (512
+samples at 100 kHz after boot, `scope 1024 10000` switches it to 1k/10 kHz),
+periods the ADC at 1..30 Hz and pauses on the test pages (they need the ADC for
+their own captures) and for 2 s after an explicit request, so `scope` prints
+the capture it asked for.  `scope live` also reports how many preview captures
+ran and the return code of the last one, which is how a stalled preview shows
+up.
+
+One live update is one complete page draw plus one framebuffer flush, which
+takes about 10 ms on this board (`info` prints `redraw: <frames>, <avg> ms
+avg, <max> ms max`), so the default 15 Hz costs ~15 % of the core and the preview tops out
+around 26 updates/s (`scope live 30`).  The plot has a **fixed vertical range**,
+never auto-scaled to the capture: 0..255 raw counts, or plus/minus half of
+`full_scale_mv` once the probe is calibrated (the caption prints the range in
+use).  An idle input is therefore a flat line in the middle instead of a
+screen full of noise, and the trace does not jump between captures.
 
 Example capture output (raw counts when no calibration is applied, millivolts
 once one is):
@@ -799,6 +824,7 @@ siggen <wave> [hz] [mVpp] [duty]
             sine square full revstep saw half lorentz sink
 buzzer off  silence the buzzer
 scope [n] [hz]  capture external ADC and print CSV
+scope live [on|off|hz]  continuous status-page preview (15 Hz default)
 battery     battery voltage, capacity, charger state
 selftest    run peripheral checks
 test        interactive test page: buttons + probe calibration

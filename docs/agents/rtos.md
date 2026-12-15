@@ -43,7 +43,7 @@ changes.  It is CR/LF wrapped and ends with a `> ` prompt.
 
 | Owner | Owns | Rule |
 | --- | --- | --- |
-| `scope` task | TMR4, DMA1 C7, `dso510_scope_capture()`, AC/DC coupling (PC5) | call `app_scope_capture()`, never `dso510_scope_capture()`, from another task; `dso510_scope_set_coupling()` is the only PC5 driver |
+| `scope` task | TMR4, DMA1 C7, `dso510_scope_capture()`, AC/DC coupling (PC5) | call `app_scope_capture()`, never `dso510_scope_capture()`, from another task; `dso510_scope_set_coupling()` is the only PC5 driver.  The task also captures on its own for the status-page preview (`app_scope_live_set()`, 15 Hz by default, `scope live` on the console) while that page is visible; an explicit capture request pauses the preview for 2 s so the caller can print what it captured |
 | `siggen` task | DAC1, TMR6, DMA2 C3 | configure via `siggen_set_wave/frequency/amplitude/duty()` (own mutex, never the ui lock); `siggen_debug_dump()`/`siggen_rate_test()` print, so only the console calls them |
 | `house` task | ADC1 (battery on PC3), PA8 charger detect | only `battery_poll(millis())`; others read `battery_snapshot()`/`battery_voltage_mv()`/`battery_percent_estimate()`/`battery_charging()` |
 | `input` task | key pins | see [input](input.md) |

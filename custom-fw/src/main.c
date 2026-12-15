@@ -79,6 +79,7 @@ static void print_help(void)
   uart_puts("  sine off    alias for 'siggen off'\r\n");
   uart_puts("  buzzer off  silence the buzzer\r\n");
   uart_puts("  scope [n] [hz]  capture external ADC and print CSV\r\n");
+  uart_puts("  scope live [on|off|hz]  status-page preview (15 Hz by default)\r\n");
   uart_puts("  battery     battery voltage, capacity, charger state\r\n");
   uart_puts("  selftest    run peripheral checks\r\n");
   uart_puts("  test        interactive test screen: buttons, probe cal, loop "
@@ -155,6 +156,20 @@ static void dump_region(uint32_t address, uint32_t length)
  * the console task (3 KiB stack), so it must not live on the stack. */
 static scope_view_t s_view;
 
+static void scope_live_report(void)
+{
+  uint32_t hz = app_scope_live_hz();
+  if (hz == 0u) {
+    uart_puts("scope live: off (the status page keeps the last capture)\r\n");
+  } else {
+    uart_printf("scope live: %lu Hz on the status page, %lu captures, "
+                "last rc=%d\r\n",
+                (unsigned long)hz,
+                (unsigned long)app_scope_live_captures(),
+                app_scope_live_last_rc());
+  }
+}
+
 static void cmd_scope(const char *args)
 {
   uint32_t count = 512u;
@@ -162,6 +177,28 @@ static void cmd_scope(const char *args)
 
   const char *p = args;
   while (*p == ' ') p++;
+
+  /* `scope live [on|off|<hz>]`: continuous preview on the status page. */
+  if (strncmp(p, "live", 4) == 0) {
+    p += 4;
+    while (*p == ' ') p++;
+    if (*p == 0) {
+      scope_live_report();
+      return;
+    }
+    if (strncmp(p, "off", 3) == 0) {
+      app_scope_live_set(0u);
+    } else if (strncmp(p, "on", 2) == 0) {
+      app_scope_live_set(APP_SCOPE_LIVE_DEFAULT_HZ);
+    } else {
+      char *end = (char *)p;
+      uint32_t hz = (uint32_t)strtoul(p, &end, 0);
+      app_scope_live_set(hz);
+    }
+    scope_live_report();
+    return;
+  }
+
   if (*p) {
     char *end = (char *)p;
     count = (uint32_t)strtoul(end, &end, 0);
@@ -190,7 +227,7 @@ static void cmd_scope(const char *args)
   uart_printf("# capture ok count=%lu rate=%luHz trigger=%lu unit=%s\r\n",
               (unsigned long)s_view.count, (unsigned long)s_view.rate,
               (unsigned long)s_view.trigger, s_view.mv ? "mV" : "counts");
-  app_scope_print_csv();
+  app_scope_print_csv(&s_view);
 }
 
 static void cmd_battery(void)
@@ -624,6 +661,7 @@ static void handle_command(const char *cmd)
     uint32_t uptime = millis();
     int last_key = ui->last_key;
     int dma_ok = ui->dma_ok;
+    uint32_t frames = ui->frames;
     app_ui_unlock();
 
     uart_printf("uptime   : %lu ms\r\n", (unsigned long)uptime);
@@ -650,6 +688,11 @@ static void handle_command(const char *cmd)
     uart_printf("heap     : %lu free, %lu min ever\r\n",
                 (unsigned long)xPortGetFreeHeapSize(),
                 (unsigned long)xPortGetMinimumEverFreeHeapSize());
+    /* One live preview update is one page draw + framebuffer flush. */
+    uart_printf("redraw   : %lu frames, %lu ms avg, %lu ms max\r\n",
+                (unsigned long)frames,
+                (unsigned long)app_gui_redraw_avg_ms(),
+                (unsigned long)app_gui_redraw_max_ms());
   } else if (strcmp(cmd, "tasks") == 0) {
     app_debug_report();
   } else if (strcmp(cmd, "flash") == 0) {

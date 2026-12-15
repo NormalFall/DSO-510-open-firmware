@@ -26,6 +26,20 @@
 
 #define SCOPE_QUEUE_LEN 1
 
+/* Live preview on the status page: while this is enabled (and that page is
+ * the visible one) the scope task captures on its own every period, so the
+ * waveform and the numbers next to it keep updating without a `scope`
+ * command.  The default shape is 512 samples at 100 kHz - the same as the
+ * plain `scope` command - and the last explicit capture request (console or
+ * test page) re-uses its count/rate for the preview. */
+#define SCOPE_LIVE_DEFAULT_HZ 15u
+#define SCOPE_LIVE_MIN_HZ     1u
+#define SCOPE_LIVE_MAX_HZ     30u
+/* Quiet time after an explicit capture request.  The console prints its CSV
+ * after the capture returns; without this the preview would replace the
+ * published view while the caller is still printing it. */
+#define SCOPE_LIVE_PAUSE_MS   2000u
+
 typedef struct {
   uint32_t count;
   uint32_t rate;
@@ -39,9 +53,25 @@ static volatile int s_gui_pending;
 
 static QueueHandle_t s_scope_queue;
 
+/* Redraw timing (see app_gui_task). */
+static uint32_t s_gui_ms_sum;
+static uint32_t s_gui_ms_max;
+static uint32_t s_gui_redraws;
+
 static uint8_t s_capture_buf[APP_SCOPE_MAX_SAMPLES];   /* raw DMA target */
 static int16_t s_view_buf[APP_SCOPE_MAX_SAMPLES];      /* calibrated copy */
 static volatile int s_scope_rc;
+
+/* Live preview settings (see SCOPE_LIVE_* above).  s_live_hz is read by the
+ * gui task to caption the plot, so it stays a single volatile word. */
+static volatile uint32_t s_live_hz = SCOPE_LIVE_DEFAULT_HZ;
+static uint32_t s_live_count = 512u;
+static uint32_t s_live_rate = 100000u;
+static volatile uint32_t s_live_pause_until;
+/* Diagnostics for `scope live`: how many preview captures ran and how the
+ * last one ended (captures that fail publish nothing). */
+static volatile uint32_t s_live_captures;
+static volatile int s_live_rc;
 
 /* Survives a reset; shown as "boot N" in the GUI header. */
 __attribute__((section(".noinit"))) static volatile uint32_t s_boot_magic;
@@ -127,73 +157,98 @@ static void draw_status_page(const ui_state_t *ui)
 
   const int y = 30;
   const int dy = 20;
+  /* Labels sit 4 px lower so they line up with the 16 px value cells. */
+  const int ly = y + 4;
 
-  gui_text(8, y, "Uptime", label, bg, 1);
-  gui_printf(80, y, value, bg, 2, "%lu s",
-             (unsigned long)(ui->uptime_ms / 1000u));
+  gui_text(8, ly, "Uptime", label, bg, 1);
+  gui_printf_font(80, y, value, bg, 1, &gui_font_big, "%lu s",
+                  (unsigned long)(ui->uptime_ms / 1000u));
 
-  gui_text(8, y + dy, "Flash", label, bg, 1);
-  gui_printf(80, y + dy, value, bg, 2, "%06lX", (unsigned long)ui->flash_id);
+  gui_text(8, ly + dy, "Flash", label, bg, 1);
+  gui_printf_font(80, y + dy, value, bg, 1, &gui_font_big, "%06lX",
+                  (unsigned long)ui->flash_id);
 
-  gui_text(8, y + 2 * dy, "Charger", label, bg, 1);
-  gui_printf(80, y + 2 * dy, charging ? good : bad, bg, 2, "%s",
-             charging ? "yes" : "no");
+  gui_text(8, ly + 2 * dy, "Charger", label, bg, 1);
+  gui_printf_font(80, y + 2 * dy, charging ? good : bad, bg, 1, &gui_font_big,
+                  "%s", charging ? "yes" : "no");
 
-  gui_text(8, y + 3 * dy, "Key", label, bg, 1);
-  gui_printf(80, y + 3 * dy, accent, bg, 2, "%s", key_name(ui->last_key));
+  gui_text(8, ly + 3 * dy, "Key", label, bg, 1);
+  gui_printf_font(80, y + 3 * dy, accent, bg, 1, &gui_font_big, "%s",
+                  key_name(ui->last_key));
 
   const int rx = 168;
   const int rv = 232;
 
-  gui_text(rx, y, "DMA", label, bg, 1);
-  gui_printf(rv, y,
-             ui->dma_ok == SIGGEN_DMA_OFF ? label
-             : (ui->dma_ok > 0 ? good : accent),
-             bg, 2, "%s",
-             ui->dma_ok > 0 ? "run"
-                           : (ui->dma_ok == SIGGEN_DMA_SOFTWARE
-                                  ? "sw"
-                                  : (ui->dma_ok == SIGGEN_DMA_OFF ? "off"
-                                                                  : "?")));
+  gui_text(rx, ly, "DMA", label, bg, 1);
+  gui_printf_font(rv, y,
+                  ui->dma_ok == SIGGEN_DMA_OFF
+                      ? label
+                      : (ui->dma_ok > 0 ? good : accent),
+                  bg, 1, &gui_font_big, "%s",
+                  ui->dma_ok > 0 ? "run"
+                                : (ui->dma_ok == SIGGEN_DMA_SOFTWARE
+                                       ? "sw"
+                                       : (ui->dma_ok == SIGGEN_DMA_OFF ? "off"
+                                                                      : "?")));
 
-  gui_text(rx, y + dy, "Rate", label, bg, 1);
-  gui_printf(rv, y + dy, value, bg, 2, "%lu kHz",
-             (unsigned long)(ui->scope.rate / 1000u));
+  gui_text(rx, ly + dy, "Rate", label, bg, 1);
+  gui_printf_font(rv, y + dy, value, bg, 1, &gui_font_big, "%lu kHz",
+                  (unsigned long)(ui->scope.rate / 1000u));
 
-  gui_text(rx, y + 2 * dy, "Samples", label, bg, 1);
-  gui_printf(rv, y + 2 * dy, value, bg, 2, "%lu",
-             (unsigned long)ui->scope.count);
+  gui_text(rx, ly + 2 * dy, "Samples", label, bg, 1);
+  gui_printf_font(rv, y + 2 * dy, value, bg, 1, &gui_font_big, "%lu",
+                  (unsigned long)ui->scope.count);
 
-  gui_text(rx, y + 3 * dy, "Min/Max", label, bg, 1);
-  /* Scale 1: "-1500/1681 mV" at scale 2 would run off the panel. */
+  gui_text(rx, ly + 3 * dy, "Min/Max", label, bg, 1);
+  /* 5x8: "-1500/1681 mV" is the widest value on this page. */
   gui_printf(rv, y + 3 * dy + 4, value, bg, 1, "%d/%d %s", ui->scope.min,
              ui->scope.max, ui->scope.mv ? "mV" : "cnt");
 
-  gui_text(8, y + 4 * dy, "Batt", label, bg, 1);
+  gui_text(8, ly + 4 * dy, "Batt", label, bg, 1);
   if (batt.valid) {
-    gui_printf(80, y + 4 * dy, batt.pct > 20u ? good : bad, bg, 2,
-               "%lu%%", (unsigned long)batt.pct);
-    gui_printf(132, y + 4 * dy + 4, value, bg, 1, "%lu.%02luV",
+    gui_printf_font(80, y + 4 * dy, batt.pct > 20u ? good : bad, bg, 1,
+                    &gui_font_big, "%lu%%", (unsigned long)batt.pct);
+    gui_printf(116, y + 4 * dy + 4, value, bg, 1, "%lu.%02luV",
                (unsigned long)(batt.mv / 1000u),
                (unsigned long)((batt.mv % 1000u) / 10u));
   } else {
-    gui_text(80, y + 4 * dy, "--", label, bg, 2);
+    gui_text_font(80, y + 4 * dy, "--", label, bg, 1, &gui_font_big);
   }
 
-  gui_text(rx, y + 4 * dy, "Trig", label, bg, 1);
-  gui_printf(rv, y + 4 * dy, value, bg, 2, "%lu",
-             (unsigned long)ui->scope.trigger);
+  gui_text(rx, ly + 4 * dy, "Trig", label, bg, 1);
+  gui_printf_font(rv, y + 4 * dy, value, bg, 1, &gui_font_big, "%lu",
+                  (unsigned long)ui->scope.trigger);
 
-  gui_printf(8, 126, label, bg, 1, "Scope capture (PB0-7, TMR4)  [%s]",
-             ui->scope.mv ? "mV" : "raw counts");
-  int py = 140;
-  int ph = 240 - py - 4;
-  if (ui->scope.valid) {
-    gui_plot(2, py, 316, ph, 8, 0x4208, ui->scope.data, ui->scope.count,
-             ui->scope.min, ui->scope.max, 0x07FF, bg);
+  /* Fixed vertical range: the plot never rescales to the capture's min/max,
+   * so an idle input is a flat line instead of a screen full of noise and the
+   * trace does not jump between captures.  The span is the full 8-bit range of
+   * the capture (255 counts, or `full_scale_mv` once calibrated); the millivolt
+   * case is zero-centred because the calibration removes the bias. */
+  const uint32_t live_hz = app_scope_live_hz();
+  const int16_t span = ui->scope.span > 0 ? ui->scope.span : 255;
+  const int16_t lo = ui->scope.mv ? (int16_t)(-(int32_t)span / 2) : 0;
+  const int16_t hi = (int16_t)(lo + span);
+
+  if (live_hz != 0u) {
+    gui_printf(10, 128, accent, bg, 1,
+               "Scope live %lu Hz (PB0-7, TMR4)  %d..%d %s",
+               (unsigned long)live_hz, lo, hi, ui->scope.mv ? "mV" : "cnt");
   } else {
+    gui_printf(10, 128, label, bg, 1,
+               "Scope capture (PB0-7, TMR4)  %d..%d %s", lo, hi,
+               ui->scope.mv ? "mV" : "cnt");
+  }
+
+  int py = 140;
+  int ph = 240 - py - 5;
+  if (!ui->scope.valid) {
     gui_round_rect(2, py, 316, ph, 8, 0x4208, bg);
-    gui_text(90, py + 40, "run: scope 512 100000", label, bg, 1);
+    gui_text(88, py + 40, live_hz != 0u ? "waiting for the first capture..."
+                                       : "run: scope 512 100000",
+             label, bg, 1);
+  } else {
+    gui_plot(2, py, 316, ph, 8, 0x4208, ui->scope.data, ui->scope.count, lo,
+             hi, 0x07FF, bg);
   }
 }
 
@@ -226,6 +281,7 @@ void app_gui_task(void *arg)
     (void)xTaskNotifyWait(0, GUI_NOTIFY_ALL, &flags, pdMS_TO_TICKS(1000));
 
     ui_state_t *ui = app_ui_lock();
+    const uint32_t t_start = millis(); /* draw + flush, not the lock wait */
 
     ui->uptime_ms = millis();
     ui->frames++;
@@ -243,60 +299,176 @@ void app_gui_task(void *arg)
     app_ui_unlock();
 
     gui_flush();
+
+    /* Redraw cost: one page draw plus the framebuffer flush (the wait for the
+     * ui lock is not counted).  The live preview asks for up to
+     * SCOPE_LIVE_MAX_HZ of these, so `info` reports what one actually takes. */
+    const uint32_t dt = millis() - t_start;
+    s_gui_ms_sum += dt;
+    s_gui_redraws++;
+    if (dt > s_gui_ms_max) {
+      s_gui_ms_max = dt;
+    }
   }
+}
+
+uint32_t app_gui_redraw_avg_ms(void)
+{
+  const uint32_t n = s_gui_redraws;
+  return n == 0u ? 0u : s_gui_ms_sum / n;
+}
+
+uint32_t app_gui_redraw_max_ms(void)
+{
+  return s_gui_ms_max;
 }
 
 /* ------------------------------------------------------------------ */
 /* Scope task                                                         */
 /* ------------------------------------------------------------------ */
+/* One capture through the whole pipeline and publish it into the ui state.
+ * Returns the raw capture return code (0 = ok). */
+static int scope_capture_publish(uint32_t count, uint32_t rate)
+{
+  /* 1. Raw capture: the DMA writes 8-bit counts straight from the ADC bus. */
+  int rc = dso510_scope_capture(s_capture_buf, count, rate);
+  uint32_t actual = dso510_scope_last_rate();
+
+  if (rc != 0) {
+    return rc;
+  }
+
+  /* 2. Take a calibration snapshot (lock held for the struct copy only),
+   *    then convert the buffer with the lock released. */
+  dso510_cal_t cal;
+  dso510_cal_get(&cal);
+  dso510_cal_apply(&cal, s_capture_buf, s_view_buf, count);
+
+  /* 3. Trigger and range on the published values: zero volts once
+   *    calibrated, mid-scale counts when not. */
+  int16_t level = cal.valid ? 0 : 128;
+  uint32_t trigger = dso510_scope_find_trigger(s_view_buf, count, level,
+                                               DSO510_TRIG_RISING);
+  int16_t min = s_view_buf[0];
+  int16_t max = s_view_buf[0];
+  for (uint32_t i = 1; i < count; i++) {
+    if (s_view_buf[i] < min) min = s_view_buf[i];
+    if (s_view_buf[i] > max) max = s_view_buf[i];
+  }
+
+  /* 4. Publish.  The ui lock is only held for the copy. */
+  ui_state_t *ui = app_ui_lock();
+  memcpy(ui->scope.data, s_view_buf, count * sizeof(int16_t));
+  ui->scope.count = count;
+  ui->scope.rate = actual;
+  ui->scope.trigger = trigger;
+  ui->scope.min = min;
+  ui->scope.max = max;
+  /* Fixed plot range: the whole 8-bit span, in mV once calibrated.  The GUI
+   * must not rescale to min/max - that made an idle input look like a full
+   * screen of noise and made the trace jump between captures. */
+  ui->scope.span = (int16_t)(cal.valid ? cal.full_scale_mv : 255);
+  ui->scope.mv = cal.valid;
+  ui->scope.valid = 1;
+  app_ui_unlock();
+
+  app_ui_refresh();
+  return 0;
+}
+
+void app_scope_live_set(uint32_t hz)
+{
+  if (hz > SCOPE_LIVE_MAX_HZ) {
+    hz = SCOPE_LIVE_MAX_HZ;
+  }
+  s_live_hz = hz;
+  /* Redraw now, so the caption and the empty-plot hint follow at once. */
+  app_ui_refresh();
+}
+
+uint32_t app_scope_live_hz(void)
+{
+  return s_live_hz;
+}
+
+uint32_t app_scope_live_captures(void)
+{
+  return s_live_captures;
+}
+
+int app_scope_live_last_rc(void)
+{
+  return s_live_rc;
+}
+
+/* Should the scope task capture on its own right now?  That is the case when
+ * the preview is enabled, the status page is the visible one (the test pages
+ * need the ADC for their own captures and draw their own data) and no
+ * explicit request has just been served. */
+static int scope_live_active(void)
+{
+  if (s_live_hz == 0u) {
+    return 0;
+  }
+  if ((int32_t)(millis() - s_live_pause_until) < 0) {
+    return 0;
+  }
+
+  ui_state_t *ui = app_ui_lock();
+  int status_page = (ui->screen == APP_SCREEN_STATUS);
+  app_ui_unlock();
+  return status_page;
+}
+
 void app_scope_task(void *arg)
 {
   (void)arg;
   scope_request_t req;
 
   for (;;) {
-    if (xQueueReceive(s_scope_queue, &req, portMAX_DELAY) != pdTRUE) {
-      continue;
-    }
+    /* Wait for a capture request; when the live preview is on, wake up once
+     * per period instead of blocking forever. */
+    uint32_t hz = s_live_hz;
+    TickType_t wait = portMAX_DELAY;
+    req.requester = NULL;
 
-    /* 1. Raw capture: the DMA writes 8-bit counts straight from the ADC bus. */
-    int rc = dso510_scope_capture(s_capture_buf, req.count, req.rate);
-    uint32_t rate = dso510_scope_last_rate();
-
-    if (rc == 0) {
-      /* 2. Take a calibration snapshot (lock held for the struct copy only),
-       *    then convert the buffer with the lock released. */
-      dso510_cal_t cal;
-      dso510_cal_get(&cal);
-      dso510_cal_apply(&cal, s_capture_buf, s_view_buf, req.count);
-
-      /* 3. Trigger and range on the published values: zero volts once
-       *    calibrated, mid-scale counts when not. */
-      int16_t level = cal.valid ? 0 : 128;
-      uint32_t trigger = dso510_scope_find_trigger(s_view_buf, req.count,
-                                                   level, DSO510_TRIG_RISING);
-      int16_t min = s_view_buf[0];
-      int16_t max = s_view_buf[0];
-      for (uint32_t i = 1; i < req.count; i++) {
-        if (s_view_buf[i] < min) min = s_view_buf[i];
-        if (s_view_buf[i] > max) max = s_view_buf[i];
+    if (hz != 0u) {
+      if (hz < SCOPE_LIVE_MIN_HZ) {
+        hz = SCOPE_LIVE_MIN_HZ;
       }
-
-      /* 4. Publish.  The ui lock is only held for the copy. */
-      ui_state_t *ui = app_ui_lock();
-      memcpy(ui->scope.data, s_view_buf, req.count * sizeof(int16_t));
-      ui->scope.count = req.count;
-      ui->scope.rate = rate;
-      ui->scope.trigger = trigger;
-      ui->scope.min = min;
-      ui->scope.max = max;
-      ui->scope.mv = cal.valid;
-      ui->scope.valid = 1;
-      app_ui_unlock();
-
-      app_ui_refresh();
+      if (hz > SCOPE_LIVE_MAX_HZ) {
+        hz = SCOPE_LIVE_MAX_HZ;
+      }
+      wait = pdMS_TO_TICKS(1000u / hz);
+      if (wait == 0u) {
+        wait = 1u;
+      }
     }
 
+    if (xQueueReceive(s_scope_queue, &req, wait) != pdTRUE) {
+      if (!scope_live_active()) {
+        continue;
+      }
+      /* Self-driven preview capture: nobody is waiting for it. */
+      req.count = s_live_count;
+      req.rate = s_live_rate;
+      req.requester = NULL;
+    }
+
+    int rc = scope_capture_publish(req.count, req.rate);
+
+    if (req.requester == NULL) {
+      s_live_captures++;
+      s_live_rc = rc;
+      continue; /* live preview: no requester to wake up */
+    }
+
+    /* Explicit request (console, test page): adopt its shape for the live
+     * preview and keep the preview away from the published view long enough
+     * for the caller to print it. */
+    s_live_count = req.count;
+    s_live_rate = req.rate;
+    s_live_pause_until = millis() + SCOPE_LIVE_PAUSE_MS;
     s_scope_rc = rc;
     (void)xTaskNotifyGive(req.requester);
   }
@@ -336,18 +508,16 @@ void app_scope_view(scope_view_t *out)
   app_ui_unlock();
 }
 
-void app_scope_print_csv(void)
+void app_scope_print_csv(const scope_view_t *view)
 {
-  /* Single console-task caller, so a file-static snapshot is enough and
-   * keeps 1 KiB off the console task stack. */
-  static scope_view_t view;
-
-  app_scope_view(&view);
-  if (!view.valid) {
+  /* The caller owns the snapshot (a scope_view_t is ~2 KiB, too much for the
+   * console task stack): printing from its own copy also means the live
+   * preview cannot replace the capture halfway through the CSV. */
+  if (view == 0 || !view->valid) {
     uart_puts("# no capture available\r\n");
     return;
   }
-  dso510_scope_print_csv(view.data, view.count, view.rate, view.mv);
+  dso510_scope_print_csv(view->data, view->count, view->rate, view->mv);
 }
 
 /* ------------------------------------------------------------------ */

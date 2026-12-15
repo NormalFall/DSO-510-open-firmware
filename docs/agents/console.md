@@ -21,6 +21,8 @@ selftest    clock / SPI flash / battery / scope / DAC-DMA checks (probes the
             generator path and restores its on/off state)
 battery     raw ADC count, ADC-pin mV, pack mV, capacity %, charger
 scope [n] [hz]  capture external ADC, prints CSV
+scope live [on|off|hz]  status-page preview (15 Hz default, 1..30; reports
+            capture count + last rc; off = freeze the last capture)
 dacdbg      TMR6/DAC/DMA2 C3 register dump
 dacrate     DAC DMA request rate (expect ~100 kHz)
 siggen [on|off|<wave> [hz] [mVpp] [duty]]

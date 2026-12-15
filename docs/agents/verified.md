@@ -13,6 +13,23 @@ and hashes come from `make report`.
 - The in-app updater works end to end and the device re-enumerates within a few
   seconds, in both directions (RTOS image <-> bare-metal helper image).  This
   exercises the `CONTROL.SPSEL` hand-over for old and new images.
+- The status page keeps the scope live: with `scope live` on (default, 15 Hz)
+  the preview capture counter grows by ~15 per second, the plot and the
+  min/max/trigger/samples numbers follow the probe (generator off <-> sine,
+  front-end range 1 <-> 8) within one period, and `scope live` reports
+  `last rc=0`.  The preview pauses on the test page (counter frozen, the page
+  still redraws once per second) and resumes on `test exit`; an explicit
+  `scope <n>` capture still prints exactly the requested capture with the
+  preview running.
+- One live update (page draw + framebuffer flush) takes ~10 ms, reported by
+  `info` as `redraw: <frames>, 10 ms avg, 16 ms max`.  Throttled over 5 s the
+  delivered update rate is ~14/s at the default 15 Hz, ~18/s at 20 Hz and
+  ~26/s at 30 Hz - i.e. the ceiling is the redraw, not the capture (512
+  samples at 100 kHz = ~5 ms).
+- The plot is never auto-scaled: with the probe uncalibrated the caption reads
+  `0..255 cnt` and an idle input is a flat line at mid-height instead of a
+  screen full of noise; a calibrated capture would read plus/minus half of
+  `full_scale_mv` and stay put between captures.
 
 ## Signal generator
 
