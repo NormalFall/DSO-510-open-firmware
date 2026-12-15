@@ -146,6 +146,8 @@ void usb_serial_shutdown(void)
 void usb_serial_poll(void)
 {
   uint8_t packet[64];
+  /* Set when the last flushed packet filled the bulk IN endpoint exactly. */
+  static int tx_need_zlp;
 
   if (!usb_started) {
     return;
@@ -160,14 +162,23 @@ void usb_serial_poll(void)
   }
 
   if (usb_core_dev.conn_state != USB_CONN_STATE_CONFIGURED) {
+    tx_need_zlp = 0;
     return;
   }
 
-  /* Flush queued console bytes in <=64-byte bulk transfers. */
+  /* Flush queued console bytes in <=64-byte bulk transfers.  A transfer whose
+   * last packet is exactly the endpoint maximum size has to be terminated with
+   * a zero-length packet: without it the host keeps the transfer open until
+   * the next write starts, so a reply that happens to be a multiple of 64
+   * bytes would only show up after the next command. */
   for (;;) {
     uint16_t head = tx_head;
     uint16_t tail = tx_tail;
     if (head == tail) {
+      if (tx_need_zlp &&
+          usb_vcp_send_data(&usb_core_dev, tx_ring, 0u) == SUCCESS) {
+        tx_need_zlp = 0;
+      }
       break;
     }
 
@@ -181,6 +192,7 @@ void usb_serial_poll(void)
       break;
     }
     tx_tail = (uint16_t)((tail + chunk) % USB_TX_RING_SIZE);
+    tx_need_zlp = (chunk == 64u);
   }
 }
 

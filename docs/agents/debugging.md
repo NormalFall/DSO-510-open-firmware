@@ -27,6 +27,11 @@ Back to [AGENTS.md](../../AGENTS.md).
   vendor CDC stack reports phantom RX data while the boot banner is still being
   transmitted (`cdc_class.c` PMA buffer).  It is cosmetic: `tools/update.py`
   drains the banner and waits for `>` first, so updates are unaffected.
+- A CDC bulk transfer whose last packet is exactly 64 bytes must be terminated
+  with a zero-length packet, or the host keeps waiting for the end of the
+  transfer until the next one starts.  `usb_serial_poll()` sends the ZLP
+  (`tx_need_zlp`).  Symptom when it is missing: a reply only appears after the
+  next keystroke, for every reply that happens to be a multiple of 64 bytes.
 
 ## DMA request routing
 
