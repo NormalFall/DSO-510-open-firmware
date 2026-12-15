@@ -36,7 +36,7 @@ extern void delay_ms(uint32_t ms);
 #include "cdc_desc.h"
 
 #define USB_RX_RING_SIZE 256u
-#define USB_TX_RING_SIZE 1024u
+#define USB_TX_RING_SIZE 8192u
 
 usbd_core_type usb_core_dev;
 
@@ -204,6 +204,21 @@ int usb_serial_getc(void)
   int c = rx_ring[rx_tail];
   rx_tail = (uint16_t)((rx_tail + 1u) % USB_RX_RING_SIZE);
   return c;
+}
+
+void usb_serial_write(const void *data, uint32_t len)
+{
+  const uint8_t *p = (const uint8_t *)data;
+  for (uint32_t i = 0; i < len; i++) {
+    usb_serial_putc((char)p[i]);
+  }
+}
+
+void usb_serial_flush_tx(void)
+{
+  /* Only safe while no transfer is in flight: the USB scope mode calls this
+   * from the console task before the first frame, after the host command. */
+  tx_tail = tx_head;
 }
 
 void usb_serial_putc(char c)

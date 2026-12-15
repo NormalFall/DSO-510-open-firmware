@@ -17,8 +17,8 @@
  * and long-press gestures below are console policy built on top of them.
  *
  * Console commands: help, info, flash, keys, key (fake input), lcd, siggen,
- * sine on|off, buzzer off, scope, battery, test, selftest, tasks, off,
- * iap hold, iapflag, dump, locktest, update.
+ * sine on|off, buzzer off, scope, usb (PC GUI streaming mode), battery, test,
+ * selftest, tasks, off, iap hold, iapflag, dump, locktest, update.
  */
 
 #include "FreeRTOS.h"
@@ -80,6 +80,9 @@ static void print_help(void)
   uart_puts("  buzzer off  silence the buzzer\r\n");
   uart_puts("  scope [n] [hz]  capture external ADC and print CSV\r\n");
   uart_puts("  scope live [on|off|hz]  status-page preview (15 Hz by default)\r\n");
+  uart_puts("  usb on      dedicated USB streaming mode for the PC GUI\r\n");
+  uart_puts("              (binary frames; any key or 'usb off' exits)\r\n");
+  uart_puts("  usb off     leave USB streaming mode\r\n");
   uart_puts("  battery     battery voltage, capacity, charger state\r\n");
   uart_puts("  selftest    run peripheral checks\r\n");
   uart_puts("  test        interactive test screen: buttons, probe cal, loop "
@@ -757,6 +760,24 @@ static void handle_command(const char *cmd)
     cmd_coupling(cmd + 8);
   } else if (strncmp(cmd, "scope", 5) == 0) {
     cmd_scope(cmd + 5);
+  } else if (strcmp(cmd, "usb on") == 0 || strcmp(cmd, "usb") == 0) {
+    if (app_usb_active()) {
+      app_usb_report();
+    } else {
+      app_usb_enter();
+    }
+  } else if (strcmp(cmd, "usb off") == 0) {
+    if (app_usb_active()) {
+      app_usb_exit("console");
+    } else {
+      uart_puts("usb: not in streaming mode\r\n");
+    }
+  } else if (strcmp(cmd, "usb status") == 0) {
+    if (app_usb_active()) {
+      app_usb_report();
+    } else {
+      uart_puts("usb: streaming mode is off\r\n");
+    }
   } else if (strcmp(cmd, "selftest") == 0) {
     uart_puts("selftest:\r\n");
     uart_printf("  clock       : %s (uptime %lu ms)\r\n",
@@ -963,6 +984,36 @@ void app_console_task(void *arg)
       continue;
     }
 
+    /* Dedicated USB streaming mode: any button press leaves it.  The event is
+     * consumed here so the normal console/test gestures do not also run. */
+    if (app_usb_active()) {
+      input_event_t ev;
+      int exit_key = 0;
+      while (input_receive(&ev)) {
+        if (ev.kind == INPUT_EVENT_PRESS || ev.kind == INPUT_EVENT_CHORD) {
+          ui_state_t *ui = app_ui_lock();
+          ui->last_key = ev.key;
+          app_ui_unlock();
+          exit_key = ev.key;
+          break;
+        }
+      }
+      if (exit_key != 0) {
+        /* The press that leaves USB mode must not fall through to the normal
+         * hold/long-press policy: a key held after the exit would otherwise
+         * start a test or reset the scope. */
+        s_hold_ms[exit_key] = s_long_ms[exit_key] =
+            input_press_ms(exit_key);
+        app_usb_exit_key(exit_key);
+        app_ui_refresh();
+        continue;
+      } else {
+        app_usb_poll();
+        vTaskDelay(1);
+        continue;
+      }
+    }
+
     input_event_t ev;
     while (input_receive(&ev)) {
       switch (ev.kind) {
@@ -1016,7 +1067,7 @@ void app_console_task(void *arg)
           uart_puts("\r\n");
           handle_command(line);
           line_len = 0;
-          if (!dso510_update_active()) {
+          if (!dso510_update_active() && !app_usb_active()) {
             uart_puts("> ");
           }
         }

@@ -52,6 +52,9 @@ static TaskHandle_t s_gui_task;
 static volatile int s_gui_pending;
 
 static QueueHandle_t s_scope_queue;
+/* Handle of the scope task, used to wake it when the live-preview shape or
+ * rate changes (it otherwise sleeps up to one preview period). */
+static TaskHandle_t s_scope_task;
 
 /* Redraw timing (see app_gui_task). */
 static uint32_t s_gui_ms_sum;
@@ -72,6 +75,14 @@ static volatile uint32_t s_live_pause_until;
  * last one ended (captures that fail publish nothing). */
 static volatile uint32_t s_live_captures;
 static volatile int s_live_rc;
+
+/* Software trigger (see app_scope_set_trigger).  s_trig_level_set remembers
+ * whether the caller chose a level; until then the level follows the unit of
+ * the published view (0 mV calibrated, 128 counts raw). */
+static volatile int s_trig_enabled = 1;
+static volatile dso510_trigger_edge_t s_trig_edge = DSO510_TRIG_RISING;
+static volatile int s_trig_level_set;
+static volatile int16_t s_trig_level;
 
 /* Survives a reset; shown as "boot N" in the GUI header. */
 __attribute__((section(".noinit"))) static volatile uint32_t s_boot_magic;
@@ -131,9 +142,11 @@ void app_ui_reinit_lcd(void)
 static void draw_header(const ui_state_t *ui)
 {
   gui_round_rect(2, 2, 316, 22, 7, 0x0339, 0x001F);
-  gui_text_font(10, 5,
-                ui->screen == APP_SCREEN_STATUS ? "DSO-510 RTOS" : "DSO-510 TEST",
-                0xFFFF, 0x001F, 1, &gui_font_big);
+  const char *title = ui->screen == APP_SCREEN_STATUS
+                          ? "DSO-510 RTOS"
+                          : (ui->screen == APP_SCREEN_USB ? "DSO-510 USB"
+                                                         : "DSO-510 TEST");
+  gui_text_font(10, 5, title, 0xFFFF, 0x001F, 1, &gui_font_big);
   gui_printf(236, 9, 0xC618, 0x001F, 1, "boot %lu",
              (unsigned long)s_boot_count);
   gui_text(292, 9, "USB", usb_serial_connected() ? 0x07E0 : 0x4208,
@@ -261,6 +274,8 @@ static void draw_ui(const ui_state_t *ui)
   } else if (ui->screen == APP_SCREEN_TEST_RUN) {
     /* The loop test draws its own progress page while it runs. */
     app_test_draw_run(ui);
+  } else if (ui->screen == APP_SCREEN_USB) {
+    app_usb_draw(ui);
   } else {
     draw_status_page(ui);
   }
@@ -346,9 +361,12 @@ static int scope_capture_publish(uint32_t count, uint32_t rate)
 
   /* 3. Trigger and range on the published values: zero volts once
    *    calibrated, mid-scale counts when not. */
-  int16_t level = cal.valid ? 0 : 128;
-  uint32_t trigger = dso510_scope_find_trigger(s_view_buf, count, level,
-                                               DSO510_TRIG_RISING);
+  int16_t level = s_trig_level_set ? s_trig_level
+                                   : (int16_t)(cal.valid ? 0 : 128);
+  uint32_t trigger = 0;
+  if (s_trig_enabled) {
+    trigger = dso510_scope_find_trigger(s_view_buf, count, level, s_trig_edge);
+  }
   int16_t min = s_view_buf[0];
   int16_t max = s_view_buf[0];
   for (uint32_t i = 1; i < count; i++) {
@@ -370,6 +388,7 @@ static int scope_capture_publish(uint32_t count, uint32_t rate)
   ui->scope.span = (int16_t)(cal.valid ? cal.full_scale_mv : 255);
   ui->scope.mv = cal.valid;
   ui->scope.valid = 1;
+  ui->scope.seq++;
   app_ui_unlock();
 
   app_ui_refresh();
@@ -382,6 +401,11 @@ void app_scope_live_set(uint32_t hz)
     hz = SCOPE_LIVE_MAX_HZ;
   }
   s_live_hz = hz;
+  /* Wake a scope task that is waiting for the old period, so `scope live on`
+   * and `usb on` start the stream immediately instead of after up to 1 s. */
+  if (s_scope_task != NULL) {
+    (void)xTaskAbortDelay(s_scope_task);
+  }
   /* Redraw now, so the caption and the empty-plot hint follow at once. */
   app_ui_refresh();
 }
@@ -415,21 +439,24 @@ static int scope_live_active(void)
   }
 
   ui_state_t *ui = app_ui_lock();
-  int status_page = (ui->screen == APP_SCREEN_STATUS);
+  int page = (ui->screen == APP_SCREEN_STATUS) ||
+             (ui->screen == APP_SCREEN_USB);
   app_ui_unlock();
-  return status_page;
+  /* USB mode stops the preview by setting the rate to 0 when it is paused. */
+  return page;
 }
 
 void app_scope_task(void *arg)
 {
   (void)arg;
   scope_request_t req;
+  s_scope_task = xTaskGetCurrentTaskHandle();
 
   for (;;) {
     /* Wait for a capture request; when the live preview is on, wake up once
      * per period instead of blocking forever. */
     uint32_t hz = s_live_hz;
-    TickType_t wait = portMAX_DELAY;
+    TickType_t wait;
     req.requester = NULL;
 
     if (hz != 0u) {
@@ -443,6 +470,10 @@ void app_scope_task(void *arg)
       if (wait == 0u) {
         wait = 1u;
       }
+    } else {
+      /* Sleep until a capture request arrives; app_scope_live_set() wakes the
+       * task with xTaskAbortDelay() when the preview is enabled. */
+      wait = portMAX_DELAY;
     }
 
     if (xQueueReceive(s_scope_queue, &req, wait) != pdTRUE) {
@@ -506,6 +537,73 @@ void app_scope_view(scope_view_t *out)
   ui_state_t *ui = app_ui_lock();
   *out = ui->scope;
   app_ui_unlock();
+}
+
+uint32_t app_scope_seq(void)
+{
+  ui_state_t *ui = app_ui_lock();
+  uint32_t seq = ui->scope.seq;
+  app_ui_unlock();
+  return seq;
+}
+
+void app_scope_set_trigger(int enabled, dso510_trigger_edge_t edge)
+{
+  s_trig_enabled = enabled ? 1 : 0;
+  s_trig_edge = (edge == DSO510_TRIG_FALLING) ? DSO510_TRIG_FALLING
+                                             : DSO510_TRIG_RISING;
+  app_ui_refresh();
+}
+
+void app_scope_set_trigger_level(int16_t level)
+{
+  s_trig_level = level;
+  s_trig_level_set = 1;
+  app_ui_refresh();
+}
+
+void app_scope_trigger(int *enabled, dso510_trigger_edge_t *edge,
+                       int16_t *level)
+{
+  if (enabled != 0) {
+    *enabled = s_trig_enabled;
+  }
+  if (edge != 0) {
+    *edge = s_trig_edge;
+  }
+  if (level != 0) {
+    *level = s_trig_level_set ? s_trig_level
+                              : (int16_t)(dso510_cal_valid() ? 0 : 128);
+  }
+}
+
+void app_scope_live_config(uint32_t count, uint32_t rate)
+{
+  if (count < 2u) {
+    count = 2u;
+  }
+  if (count > APP_SCOPE_MAX_SAMPLES) {
+    count = APP_SCOPE_MAX_SAMPLES;
+  }
+  if (rate == 0u) {
+    rate = 100000u;
+  }
+  s_live_count = count;
+  s_live_rate = rate;
+  if (s_scope_task != NULL) {
+    (void)xTaskAbortDelay(s_scope_task);
+  }
+  app_ui_refresh();
+}
+
+void app_scope_live_config_get(uint32_t *count, uint32_t *rate)
+{
+  if (count != 0) {
+    *count = s_live_count;
+  }
+  if (rate != 0) {
+    *rate = s_live_rate;
+  }
 }
 
 void app_scope_print_csv(const scope_view_t *view)

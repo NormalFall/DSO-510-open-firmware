@@ -32,6 +32,7 @@
 #include "task.h"
 
 #include "cal.h"
+#include "dso510.h"
 
 /* Task priorities (higher number = higher priority).  The input service has
  * its own pair in src/input/input.h (INPUT_TASK_PRIO / INPUT_TASK_STACK). */
@@ -70,6 +71,7 @@ typedef struct {
   int16_t span;
   int mv;      /* 1 = samples are mV, 0 = raw ADC counts */
   int valid;
+  uint32_t seq; /* bumped on every published capture (host frame pacing) */
 } scope_view_t;
 
 /* ------------------------------------------------------------------ */
@@ -86,6 +88,9 @@ typedef struct {
  * OK on that page returns to the page the test was started from; an OK hold
  * (KEY_HOLD_MS) cancels a run that is still going.  See app_test.c. */
 #define APP_SCREEN_TEST_RUN 2u
+/* Dedicated USB streaming mode (app_usb.c): the PC GUI sends `usb on`, the
+ * scope streams binary frames and any physical key leaves the page. */
+#define APP_SCREEN_USB     3u
 
 #define TEST_KEY_MASK (0x03FCu) /* bits 2..9 = RUN..LEFT (PWR excluded) */
 
@@ -219,6 +224,20 @@ void app_ui_reinit_lcd(void);   /* lcd_init() + gui_init() + redraw */
 int app_scope_capture(uint32_t count, uint32_t rate, uint32_t timeout_ms);
 void app_scope_view(scope_view_t *out);
 void app_scope_print_csv(const scope_view_t *view);
+/* Monotonic capture sequence: cheap change check for a streaming host. */
+uint32_t app_scope_seq(void);
+
+/* Software trigger applied by the capture pipeline.  `level` is in the units
+ * of the published view (mV once calibrated, raw counts otherwise).  The
+ * default is rising, enabled, mid-scale/zero. */
+void app_scope_set_trigger(int enabled, dso510_trigger_edge_t edge);
+void app_scope_set_trigger_level(int16_t level);
+void app_scope_trigger(int *enabled, dso510_trigger_edge_t *edge,
+                       int16_t *level);
+
+/* Shape of the self-driven preview captures (also used by USB streaming). */
+void app_scope_live_config(uint32_t count, uint32_t rate);
+void app_scope_live_config_get(uint32_t *count, uint32_t *rate);
 
 /* Status-page live preview.  With a non-zero refresh rate the scope task
  * captures on its own while the status page is visible, so the waveform and
@@ -259,6 +278,23 @@ uint32_t app_test_ref_mv(void);
 void app_test_report(void);             /* print results on the console */
 void app_test_draw(const ui_state_t *ui); /* only the gui task calls this */
 void app_test_draw_run(const ui_state_t *ui); /* loop-test progress page */
+
+/* ------------------------------------------------------------------ */
+/* Dedicated USB streaming mode (src/page/app_usb.c)                  */
+/* ------------------------------------------------------------------ */
+/* `usb on` switches the screen to APP_SCREEN_USB, starts the scope preview
+ * and streams binary frames over USB CDC until `usb off` or any key press.
+ * All entry points except app_usb_draw() run in the console task; the draw
+ * function runs in the gui task and only reads the ui snapshot plus the
+ * volatile counters.  See docs/agents/pc-gui.md for the protocol. */
+void app_usb_enter(void);
+void app_usb_exit(const char *reason);
+void app_usb_exit_key(int key);       /* any key: leave USB mode */
+int  app_usb_active(void);
+int  app_usb_streaming(void);
+void app_usb_poll(void);              /* console task, while active */
+void app_usb_report(void);            /* `# state` / `# gen` text lines */
+void app_usb_draw(const ui_state_t *ui); /* gui task only */
 
 void app_debug_report(void);   /* `tasks` console command */
 

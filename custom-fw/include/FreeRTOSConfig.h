@@ -112,5 +112,6 @@ extern void dso510_rtos_assert_failed(const char *file, int line);
 #define INCLUDE_uxTaskGetStackHighWaterMark        1
 #define INCLUDE_xTaskGetIdleTaskHandle             1
 #define INCLUDE_xTaskGetHandle                     1
+#define INCLUDE_xTaskAbortDelay                     1
 
 #endif /* FREERTOS_CONFIG_H */
