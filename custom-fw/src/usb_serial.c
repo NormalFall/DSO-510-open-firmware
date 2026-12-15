@@ -14,6 +14,7 @@
 /* Keep the USB translation unit on the vendor header only; the rest of the
  * firmware uses the small DSO-510 register map. */
 extern void delay_ms(uint32_t ms);
+extern uint32_t millis(void);
 
 #define USB_CRM_MISC1   (*(volatile uint32_t *)0x40021030u)
 #define USB_CRM_MISC3   (*(volatile uint32_t *)0x40021054u)
@@ -37,6 +38,11 @@ extern void delay_ms(uint32_t ms);
 
 #define USB_RX_RING_SIZE 256u
 #define USB_TX_RING_SIZE 8192u
+/* A host that closed the port leaves the CDC device *configured*, so the bulk
+ * IN endpoint simply stops completing.  Never let that stall the console: after
+ * this long without the ring draining, text output is dropped (see
+ * usb_serial_putc()). */
+#define USB_TX_STALL_MS 1000u
 
 usbd_core_type usb_core_dev;
 
@@ -47,6 +53,9 @@ static volatile uint16_t rx_tail;
 static uint8_t tx_ring[USB_TX_RING_SIZE];
 static volatile uint16_t tx_head;
 static volatile uint16_t tx_tail;
+/* millis() of the first byte that could not be queued, 0 while the ring has
+ * room.  Only the console task touches it (like tx_head/tx_tail). */
+static uint32_t tx_stall_ms;
 
 static int usb_started;
 
@@ -103,6 +112,18 @@ static int tx_put(uint8_t c)
   tx_ring[tx_head] = c;
   tx_head = next;
   return 0;
+}
+
+/* Free bytes in the TX ring (one slot is kept empty to tell full from empty).
+ * Used by the USB scope mode to queue a whole frame or none of it. */
+static uint16_t tx_space(void)
+{
+  uint16_t head = tx_head;
+  uint16_t tail = tx_tail;
+  if (head >= tail) {
+    return (uint16_t)(USB_TX_RING_SIZE - 1u - (head - tail));
+  }
+  return (uint16_t)(tail - head - 1u);
 }
 
 void usb_serial_init(void)
@@ -163,6 +184,7 @@ void usb_serial_poll(void)
 
   if (usb_core_dev.conn_state != USB_CONN_STATE_CONFIGURED) {
     tx_need_zlp = 0;
+    tx_stall_ms = 0u;
     return;
   }
 
@@ -179,6 +201,9 @@ void usb_serial_poll(void)
           usb_vcp_send_data(&usb_core_dev, tx_ring, 0u) == SUCCESS) {
         tx_need_zlp = 0;
       }
+      /* The drain caught up: output is flowing again, so usb_serial_putc()
+       * may wait a little for the next full-ring case. */
+      tx_stall_ms = 0u;
       break;
     }
 
@@ -219,6 +244,12 @@ void usb_serial_flush_tx(void)
   /* Only safe while no transfer is in flight: the USB scope mode calls this
    * from the console task before the first frame, after the host command. */
   tx_tail = tx_head;
+  tx_stall_ms = 0u;
+}
+
+uint32_t usb_serial_tx_space(void)
+{
+  return usb_started ? (uint32_t)tx_space() : 0u;
 }
 
 void usb_serial_putc(char c)
@@ -228,20 +259,38 @@ void usb_serial_putc(char c)
   }
 
   if (tx_put((uint8_t)c) == 0) {
+    tx_stall_ms = 0u;
     return;
   }
 
-  /* The ring is full.  If the host is connected, let the USB stack drain it;
-   * otherwise drop the byte rather than blocking the whole console. */
+  /* The ring is full.  A host that closed the port leaves the CDC device
+   * configured, so the endpoint can stay busy forever; blocking here would
+   * stop the console task from consuming key events (input appears dead while
+   * the GUI keeps redrawing).  Give the host a short chance to drain, then
+   * drop output until the ring moves again.  Bulk users (USB frames, `shot`)
+   * either check usb_serial_tx_space() first or accept a truncated stream. */
   if (!usb_serial_connected()) {
     return;
   }
-  for (int i = 0; i < 100; i++) {
-    usb_serial_poll();
-    if (tx_put((uint8_t)c) == 0) {
-      return;
-    }
-    delay_ms(1);
+
+  usb_serial_poll();
+  if (tx_put((uint8_t)c) == 0) {
+    tx_stall_ms = 0u;
+    return;
+  }
+
+  uint32_t now = millis();
+  if (tx_stall_ms == 0u) {
+    tx_stall_ms = now != 0u ? now : 1u;
+  }
+  if ((uint32_t)(now - tx_stall_ms) >= USB_TX_STALL_MS) {
+    return; /* stalled host: drop instead of blocking */
+  }
+
+  delay_ms(1);
+  usb_serial_poll();
+  if (tx_put((uint8_t)c) == 0) {
+    tx_stall_ms = 0u;
   }
 }
 

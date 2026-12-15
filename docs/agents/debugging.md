@@ -21,6 +21,13 @@ Back to [AGENTS.md](../../AGENTS.md).
 - The USB CDC TX/RX rings are in `usb_serial.c`; `usb_serial_poll()` must be
   called from the console task (it is, once per tick).  The updater drains USB
   RX directly with `usb_serial_getc()`.
+- A host that closes the port does **not** deconfigure the CDC device: the bulk
+  IN endpoint just stops completing and the TX ring stays full.  Do not let
+  `usb_serial_putc()` wait for it - it gives the host `USB_TX_STALL_MS` (1 s)
+  and then drops output, because a blocked console task stops consuming key
+  events while the GUI keeps redrawing (the buttons look dead).  The USB page
+  reserves a whole frame with `usb_serial_tx_space()` and drops frames instead;
+  `app_usb_poll()` leaves with `reason=host stalled` after 2 s of that.
 - Known pre-existing quirk (also present in the bare-metal build - do not chase
   it as an RTOS regression): a command typed in the first second after boot can
   arrive with junk bytes (e.g. `unknown command: ============info`).  The
@@ -64,6 +71,8 @@ request rate (expect ~100 kHz).  They print, so only the console calls them.
 | `RTOS MALLOC FAILED` | increase `configTOTAL_HEAP_SIZE` |
 | console alive, LCD never redraws | `gui` blocked on the `ui_state_t` mutex - look for code holding `app_ui_lock()` across a blocking call |
 | `info` reports very low `heap: N free` | shrink stacks before adding features |
+| buttons look dead, LCD keeps updating, no `KEY ...` lines | console task stuck writing to a closed USB host; check `usb_serial_putc()` never waits on a full TX ring (pre-fix symptom: 100 ms per byte) |
+| USB page stays on screen after the PC GUI closes | host-lost is detected from the TX ring filling (`host stalled`), not from the CDC configured state |
 | no USB descriptor after an in-app update | `CONTROL.SPSEL` hand-over or the `SHPR3`/`BASEPRI` reset (see [rtos](rtos.md)) |
 
 ## Build

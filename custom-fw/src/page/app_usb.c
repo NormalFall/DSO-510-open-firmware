@@ -67,8 +67,12 @@ static volatile int s_run;
 static volatile int s_single;
 static volatile uint32_t s_fps = USB_FPS_DEFAULT;
 static volatile uint32_t s_frames;
+static volatile uint32_t s_dropped;
 static volatile uint32_t s_cmds;
 static volatile uint32_t s_last_frame_ms;
+/* millis() of the first frame skipped because the host stopped draining the
+ * TX ring, 0 while frames fit.  See the host-stall exit in app_usb_poll(). */
+static uint32_t s_tx_full_ms;
 static volatile uint32_t s_prev_live_hz;
 static uint32_t s_prev_count;
 static uint32_t s_prev_rate;
@@ -156,12 +160,12 @@ void app_usb_report(void)
   app_scope_live_config_get(&live_count, &live_rate);
 
   uart_printf("# state count=%lu rate=%lu unit=%s trig=%s level=%d "
-              "coupling=%s range=%d fps=%lu run=%d frames=%lu\r\n",
+              "coupling=%s range=%d fps=%lu run=%d frames=%lu dropped=%lu\r\n",
               (unsigned long)live_count, (unsigned long)live_rate,
               unit_name(), trig_name(enabled, edge), (int)level,
               dso510_scope_coupling_name(dso510_scope_coupling()),
               frontend_range(), (unsigned long)s_fps, s_run ? 1 : 0,
-              (unsigned long)s_frames);
+              (unsigned long)s_frames, (unsigned long)s_dropped);
 
   siggen_state_t gen;
   siggen_snapshot(&gen);
@@ -205,6 +209,20 @@ static void usb_send_frame(const scope_view_t *view)
   if (!usb_serial_connected()) {
     return;
   }
+
+  /* Queue the frame whole or not at all: a partial frame would only make the
+   * host resynchronise on the next magic.  A full ring means the host stopped
+   * reading (a closed port keeps the CDC device configured), so drop the
+   * frame and let app_usb_poll() leave the page if it stays that way. */
+  uint32_t need = USB_FRAME_HEADER + view->count * sizeof(int16_t);
+  if (usb_serial_tx_space() < need) {
+    s_dropped++;
+    if (s_tx_full_ms == 0u) {
+      s_tx_full_ms = millis();
+    }
+    return;
+  }
+  s_tx_full_ms = 0u;
 
   uint8_t header[USB_FRAME_HEADER];
   header[0] = USB_FRAME_MAGIC0;
@@ -560,8 +578,10 @@ void app_usb_enter(void)
   s_single = 0;
   s_fps = USB_FPS_DEFAULT;
   s_frames = 0;
+  s_dropped = 0;
   s_cmds = 0;
   s_last_frame_ms = millis();
+  s_tx_full_ms = 0u;
   s_count = 512u;
   s_rate = 100000u;
   s_host_seen = usb_serial_connected();
@@ -594,6 +614,7 @@ void app_usb_exit(const char *reason)
   s_active = 0;
   s_run = 0;
   s_single = 0;
+  s_tx_full_ms = 0u;
   input_flush();
 
   ui_state_t *ui = app_ui_lock();
@@ -634,7 +655,9 @@ void app_usb_poll(void)
   }
 
   /* If the host disappeared after having been seen, leave after 2 s so the
-   * scope cannot be stranded on the streaming page by a crashed GUI. */
+   * scope cannot be stranded on the streaming page by a crashed GUI.  A closed
+   * port does not deconfigure the CDC device, so the TX ring filling up is the
+   * real symptom; usb_send_frame() records when it started dropping. */
   if (usb_serial_connected()) {
     s_host_seen = 1;
     s_host_lost_ms = 0;
@@ -645,6 +668,12 @@ void app_usb_poll(void)
       app_usb_exit("host gone");
       return;
     }
+  }
+
+  if (s_tx_full_ms != 0u &&
+      (uint32_t)(millis() - s_tx_full_ms) > 2000u) {
+    app_usb_exit("host stalled");
+    return;
   }
 
   /* Host commands: one text line at a time.  They share the console ring with
@@ -719,8 +748,9 @@ void app_usb_draw(const ui_state_t *ui)
              "rate %lu Hz  n=%lu  %s  fps %lu", (unsigned long)live_rate,
              (unsigned long)live_count, ui->scope.mv ? "mV" : "cnt",
              (unsigned long)(s_fps ? s_fps : 0u));
-  gui_printf(8, 66, value, bg, 1, "frames %lu  cmds %lu  last %lu ms ago",
+  gui_printf(8, 66, value, bg, 1, "frames %lu cmds %lu drop %lu last %lu ms",
              (unsigned long)s_frames, (unsigned long)s_cmds,
+             (unsigned long)s_dropped,
              (unsigned long)(millis() - s_last_frame_ms));
 
   int enabled;
