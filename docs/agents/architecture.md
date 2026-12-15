@@ -21,8 +21,10 @@ custom-fw/
                                pipeline
     scope.c                    external ADC capture via TMR4 + DMA1 C7,
                                owns the AC/DC coupling pin PC5
-    gui.h/.c                   320x240 framebuffer, text, bars, plot
-    font5x7.h/.c               Adafruit-GFX 5x7 font (BSD)
+    gui.h/.c                   320x240 framebuffer, text, rounded boxes,
+                               bars, plot
+    font.h                      gui_font_t face description
+    font_spleen.c              Spleen 5x8 + 8x16 bitmaps (BSD-2, generated)
     update.h/.c                W25Q staging + CRC32 + RAM programmer
   src/page/                    pages + shared UI state
     dso510_rtos.h              RTOS task layout, ui_state_t, page APIs,

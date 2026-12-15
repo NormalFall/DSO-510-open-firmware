@@ -45,6 +45,18 @@ cd custom-fw
 python3 tools/screenshot.py --port /dev/ttyACM0 -o page.png
 ```
 
+## GUI preview without the scope
+
+`tools/gui_preview.py` links the real `gui.c`/`font_spleen.c` against a host C
+compiler, draws the library sample screen and writes a PNG.  Use it after any
+change to text metrics, a font or the rounded-box geometry - the real pages
+are laid out with those numbers, so check the sample and then the scope:
+
+```sh
+cd custom-fw
+make preview          # build/gui-preview.png (needs nix shell nixpkgs#gcc)
+```
+
 ## Battery reader
 
 Finds the CDC port itself, follows re-enumeration and checks formulas, table,

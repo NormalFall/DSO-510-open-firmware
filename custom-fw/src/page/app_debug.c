@@ -100,13 +100,13 @@ void app_ui_reinit_lcd(void)
 /* ------------------------------------------------------------------ */
 static void draw_header(const ui_state_t *ui)
 {
-  gui_fill_rect(0, 0, 320, 24, 0x001F);
-  gui_text(6, 4,
-           ui->screen == APP_SCREEN_STATUS ? "DSO-510 RTOS" : "DSO-510 TEST",
-           0xFFFF, 0x001F, 2);
-  gui_printf(212, 8, 0xC618, 0x001F, 1, "boot %lu",
+  gui_round_rect(2, 2, 316, 22, 7, 0x0339, 0x001F);
+  gui_text_font(10, 5,
+                ui->screen == APP_SCREEN_STATUS ? "DSO-510 RTOS" : "DSO-510 TEST",
+                0xFFFF, 0x001F, 1, &gui_font_big);
+  gui_printf(236, 9, 0xC618, 0x001F, 1, "boot %lu",
              (unsigned long)s_boot_count);
-  gui_text(280, 8, "USB", usb_serial_connected() ? 0x07E0 : 0x4208,
+  gui_text(292, 9, "USB", usb_serial_connected() ? 0x07E0 : 0x4208,
            0x001F, 1);
 }
 
@@ -189,10 +189,10 @@ static void draw_status_page(const ui_state_t *ui)
   int py = 140;
   int ph = 240 - py - 4;
   if (ui->scope.valid) {
-    gui_plot(8, py, 304, ph, ui->scope.data, ui->scope.count, ui->scope.min,
-             ui->scope.max, 0x07FF, bg);
+    gui_plot(2, py, 316, ph, 8, 0x4208, ui->scope.data, ui->scope.count,
+             ui->scope.min, ui->scope.max, 0x07FF, bg);
   } else {
-    gui_frame(8, py, 304, ph, 0x4208);
+    gui_round_rect(2, py, 316, ph, 8, 0x4208, bg);
     gui_text(90, py + 40, "run: scope 512 100000", label, bg, 1);
   }
 }

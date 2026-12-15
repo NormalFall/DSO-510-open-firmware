@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Generate `src/dso510/font_spleen.c` from the Spleen bitmap fonts.
+
+Spleen (https://github.com/fcambus/spleen, BSD-2-Clause) is a crisp pixel font
+family; the firmware uses two faces from it:
+
+    gui_font_small   Spleen 5x8    (advance 5, line height 8)
+    gui_font_big     Spleen 8x16   (advance 8, line height 16)
+
+Both are indexed by the full byte range 0x00..0xFF, so `gui_char()` can draw
+any `char` without a lookup table (Latin-1 is complete; the C1 block is blank).
+
+Usage:
+    python3 tools/mkfont.py spleen-5x8.bdf spleen-8x16.bdf
+
+Download the BDF files (version 2.3.0) from
+<https://github.com/fcambus/spleen/tree/master> - the generated source is
+committed, so a normal build does not need them.  Re-run this only when a face
+or version changes, and check `git diff` afterwards.  The inputs this was
+last generated from:
+
+    spleen-5x8.bdf   sha256 2bb99bd2eb97f0a2f0f0c54c1e4d0eb3f59cdc6a7ceb8b8daff7ace5230ae451
+    spleen-8x16.bdf  sha256 f74bbf03d508791629f3b0ba37926851a7c5cd78f4fc069e7a270447d82c48dd
+"""
+
+import re
+import sys
+
+# (C symbol, BDF file, human readable name)
+FACES = [
+    ("gui_font_small", "spleen-5x8.bdf", "Spleen 5x8"),
+    ("gui_font_big", "spleen-8x16.bdf", "Spleen 8x16"),
+]
+
+
+class Glyph:
+    __slots__ = ("width", "height", "x_offset", "y_offset", "rows")
+
+    def __init__(self, width, height, x_offset, y_offset, rows):
+        self.width = width
+        self.height = height
+        self.x_offset = x_offset
+        self.y_offset = y_offset
+        self.rows = rows  # ints, bit (width-1-x) set = pixel in column x
+
+
+def parse_bdf(path):
+    """Return (ascent, cell_width, cell_height, {code: Glyph})."""
+    text = open(path, encoding="latin-1").read()
+    m = re.search(r"^FONTBOUNDINGBOX (-?\d+) (-?\d+) (-?\d+) (-?\d+)$", text, re.M)
+    if not m:
+        sys.exit(f"{path}: no FONTBOUNDINGBOX")
+    box_w, box_h, _, box_y = (int(v) for v in m.groups())
+    descent = -box_y
+    ascent = box_h + box_y
+    if ascent + descent != box_h:
+        sys.exit(f"{path}: inconsistent ascent/descent")
+
+    glyphs = {}
+    for block in text.split("STARTCHAR")[1:]:
+        enc = re.search(r"^ENCODING (-?\d+)", block, re.M)
+        bbx = re.search(r"^BBX (-?\d+) (-?\d+) (-?\d+) (-?\d+)", block, re.M)
+        if not enc or not bbx:
+            continue
+        code = int(enc.group(1))
+        gw, gh, gx, gy = (int(v) for v in bbx.groups())
+        rows = []
+        in_bitmap = False
+        for line in block.splitlines():
+            line = line.strip()
+            if line == "BITMAP":
+                in_bitmap = True
+                continue
+            if not in_bitmap:
+                continue
+            if not re.fullmatch(r"[0-9A-Fa-f]+", line):
+                break
+            stride = (gw + 7) // 8
+            data = int(line, 16)
+            shift = stride * 8 - gw  # BDF pads the hex data on the right
+            rows.append((data >> shift) & ((1 << gw) - 1))
+        if len(rows) != gh:
+            sys.exit(f"{path}: glyph {code}: {len(rows)} rows, expected {gh}")
+        glyphs[code] = Glyph(gw, gh, gx, gy, rows)
+    return ascent, box_w, box_h, glyphs
+
+
+def build_face(path):
+    """Return (width, height, stride, column-major bitmap for 0x00..0xFF)."""
+    ascent, width, height, glyphs = parse_bdf(path)
+    stride = (height + 7) // 8
+    blob = bytearray()
+
+    for code in range(0x100):
+        grid = [[0] * width for _ in range(height)]
+        glyph = glyphs.get(code)
+        if glyph is not None:
+            # BDF rows are top-down, spanning baseline+y_offset .. +height-1.
+            top = ascent - glyph.height - glyph.y_offset
+            for row, bits in enumerate(glyph.rows):
+                y = top + row
+                if not 0 <= y < height:
+                    continue
+                for x in range(glyph.width):
+                    if bits & (1 << (glyph.width - 1 - x)):
+                        dx = glyph.x_offset + x
+                        if 0 <= dx < width:
+                            grid[y][dx] = 1
+        # Column-major: `width` columns of `stride` bytes; bit r of byte n is
+        # the pixel at row 8*n + r (row 0 = top).
+        for x in range(width):
+            for n in range(stride):
+                value = 0
+                for r in range(8):
+                    y = n * 8 + r
+                    if y < height and grid[y][x]:
+                        value |= 1 << r
+                blob.append(value)
+    return width, height, stride, bytes(blob)
+
+
+def main(argv):
+    if len(argv) < 3:
+        sys.exit(__doc__)
+    paths = {p.rsplit("/", 1)[-1]: p for p in argv[1:]}
+
+    out = [
+        "/*\n"
+        " * Spleen bitmap fonts for the DSO-510 GUI.\n"
+        " *\n"
+        " * Spleen <https://github.com/fcambus/spleen>,\n"
+        " * Copyright (c) 2018-2026, Frederic Cambus.  BSD-2-Clause\n"
+        " * (see THIRD_PARTY.md).  Do not edit: generated by\n"
+        " * tools/mkfont.py from spleen-5x8.bdf / spleen-8x16.bdf.\n"
+        " *\n"
+        " * Layout: one glyph per byte value 0x00..0xFF, `width` columns of\n"
+        " * `stride` bytes.  Bit r of column byte n is the pixel at row\n"
+        " * 8*n + r (row 0 = top); the leftmost column comes first.\n"
+        " */\n\n"
+        '#include "font.h"\n'
+    ]
+
+    for symbol, bdf, name in FACES:
+        if bdf not in paths:
+            sys.exit(f"missing BDF: {bdf}")
+        width, height, stride, blob = build_face(paths[bdf])
+        data_symbol = symbol.replace("gui_font_", "spleen_") + "_bits"
+        out.append(f"\n/* {name}: {width}x{height}, advance {width} */\n")
+        out.append(f"static const uint8_t {data_symbol}[256 * {width * stride}] = {{\n")
+        per_line = 16
+        for i in range(0, len(blob), per_line):
+            chunk = blob[i:i + per_line]
+            out.append("    " + ", ".join(f"0x{b:02X}" for b in chunk) + ",\n")
+        out.append("};\n")
+        out.append(
+            f"const gui_font_t {symbol} = {{ {data_symbol}, {width}, "
+            f"{height}, {stride} }};\n"
+        )
+
+    print("".join(out), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -37,24 +37,27 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Adafruit-GFX 5x7 bitmap font
+## Spleen bitmap fonts
 
-`src/dso510/font5x7.c` contains the classic Adafruit-GFX 5x7 font from
-<https://github.com/adafruit/Adafruit-GFX-Library> (`src/glcdfont.c`).
+`src/dso510/font_spleen.c` contains the Spleen 5x8 and Spleen 8x16 bitmap
+fonts from <https://github.com/fcambus/spleen> (version 2.3.0).  The C source
+is generated from the BDF files by `custom-fw/tools/mkfont.py`.
+
+SPDX-License-Identifier: BSD-2-Clause
 
 ```text
-Software License Agreement (BSD License)
-
-Copyright (c) 2012 Adafruit Industries.  All rights reserved.
+Copyright (c) 2018-2026, Frederic Cambus
+All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:
 
-- Redistributions of source code must retain the above copyright notice,
-  this list of conditions and the following disclaimer.
-- Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in the
+    documentation and/or other materials provided with the distribution.
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
 AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE

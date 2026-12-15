@@ -69,8 +69,8 @@ stays an index, and every fact has one home.
   in both `ram_program_app` and `src/reset.S`.
 - Only the `console` task writes to the console; peripheral ownership and the
   ui lock rules in [rtos](docs/agents/rtos.md) are not optional.
-- Third-party code stays under its own license (FreeRTOS MIT, Adafruit font
-  BSD, Artery USB BSD-3-Clause, CMSIS Apache-2.0); see
+- Third-party code stays under its own license (FreeRTOS MIT, Spleen fonts
+  BSD-2-Clause, Artery USB BSD-3-Clause, CMSIS Apache-2.0); see
   `custom-fw/THIRD_PARTY.md`.
 
 ## Quick start

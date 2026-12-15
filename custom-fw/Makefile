@@ -15,7 +15,7 @@ TARGET  := $(BUILD)/dso510-custom
 # Board/library modules live in their own directory (src/dso510/); the
 # application layer (tasks, console, test page) and the kernel glue stay in src/.
 DSO_SRCS := src/dso510/dso510.c src/dso510/scope.c src/dso510/gui.c \
-            src/dso510/font5x7.c src/dso510/update.c src/dso510/cal.c \
+            src/dso510/font_spleen.c src/dso510/update.c src/dso510/cal.c \
             src/dso510/battery.c src/dso510/buzzer.c src/dso510/siggen.c
 # Pages / shared UI state live in src/page/ (task bodies + page modules).
 PAGE_SRCS := src/page/app_debug.c src/page/app_test.c
@@ -53,7 +53,7 @@ CFLAGS  := -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 \
 LDFLAGS := -T dso510.ld -Wl,--gc-sections -Wl,-Map=$(TARGET).map \
            -specs=nano.specs -specs=nosys.specs
 
-.PHONY: all clean size disasm update report
+.PHONY: all clean size disasm update report preview
 
 all: $(TARGET).bin $(TARGET).hex size
 
@@ -75,12 +75,13 @@ $(BUILD)/third_party/%.o: third_party/%.c | $(BUILD)
 $(TARGET).elf: $(OBJS) dso510.ld | $(BUILD)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(OBJS) -o $@
 
+# The image is written as-is: no padding to the stock app size (`make report`
+# is the place to look up the current size).  Neither the vendor IAP nor the
+# in-app updater checks the image size, so the unused tail of the app region is
+# left alone.
 $(TARGET).bin: $(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
 
-# The image is written as-is (0x8DC8 bytes, no padding to the stock 0x45480
-# app size).  Neither the vendor IAP nor the in-app updater checks the image
-# size, so the unused tail of the app region is left alone.
 $(TARGET).hex: $(TARGET).elf
 	$(OBJCOPY) -O ihex $< $@
 
@@ -110,6 +111,11 @@ report: $(TARGET).bin $(TARGET).elf
 
 disasm: $(TARGET).elf
 	$(OBJDUMP) -d -S $< | less
+
+# Host-rendered sample of the GUI library (geometry and fonts), no scope
+# needed.  Requires a host C compiler: `nix shell nixpkgs#gcc`.
+preview:
+	python3 tools/gui_preview.py -o $(BUILD)/gui-preview.png
 
 update: $(TARGET).bin
 	python3 tools/update.py --port $(PORT) $(TARGET).bin

@@ -90,9 +90,10 @@
             # image / data inspection
             imagemagick
 
-            # scripting / build
+            # scripting / build (host gcc: `make preview` in custom-fw)
             pythonPkgs
             gnumake
+            gcc
 
             # shell quality of life
             git

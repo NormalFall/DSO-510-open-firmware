@@ -1570,10 +1570,10 @@ void app_test_draw(const ui_state_t *ui)
     int hit = (seen & key_bit(key)) != 0u;
     int down = key_is_down(key);
 
-    gui_frame(x, y, 76, 19, down ? accent : (hit ? good : dim));
-    gui_fill_rect(x + 1, y + 1, 74, 17, down ? 0x0320 : bg);
-    gui_text(x + 5, y + 6, key_name(key), hit ? good : label, bg, 1);
-    gui_text(x + 56, y + 6, hit ? "ok" : "--", hit ? good : dim, bg, 1);
+    gui_round_rect(x, y, 76, 19, 5, down ? accent : (hit ? good : dim),
+                   down ? 0x0320 : bg);
+    gui_text(x + 6, y + 6, key_name(key), hit ? good : label, bg, 1);
+    gui_text(x + 57, y + 6, hit ? "ok" : "--", hit ? good : dim, bg, 1);
   }
 
   /* ---------------- probe calibration ---------------- */
@@ -1679,12 +1679,12 @@ void app_test_draw(const ui_state_t *ui)
   }
 
   /* ---------------- footer ---------------- */
-  gui_fill_rect(0, 208, 320, 32, 0x001F);
-  gui_text(8, 213, "hold 2s: RUN=loop DOWN=trig OK=cal", value, 0x001F, 1);
-  gui_text(8, 224, "MODE+OK or 'test exit' = leave", 0xC618, 0x001F, 1);
-  gui_printf(232, 213, accent, 0x001F, 1, "%lu frames",
+  gui_round_rect(2, 209, 316, 30, 8, 0x0339, 0x001F);
+  gui_text(10, 214, "hold 2s: RUN=loop DOWN=trig OK=cal", value, 0x001F, 1);
+  gui_text(10, 225, "MODE+OK or 'test exit' = leave", 0xC618, 0x001F, 1);
+  gui_printf(236, 214, accent, 0x001F, 1, "%lu frames",
              (unsigned long)ui->frames);
-  gui_printf(232, 224, value, 0x001F, 1, "%lu presses",
+  gui_printf(236, 225, value, 0x001F, 1, "%lu presses",
              (unsigned long)t->press_count);
 }
 
@@ -1764,14 +1764,14 @@ void app_test_draw_run(const ui_state_t *ui)
   }
 
   /* ---------------- footer ---------------- */
-  gui_fill_rect(0, 208, 320, 32, 0x001F);
+  gui_round_rect(2, 209, 316, 30, 8, 0x0339, 0x001F);
   if (running) {
-    gui_text(8, 213, "OK = cancel the run", accent, 0x001F, 1);
-    gui_text(8, 224, "the generator/probe are restored afterwards", 0xC618,
+    gui_text(10, 214, "OK = cancel the run", accent, 0x001F, 1);
+    gui_text(10, 225, "the generator/probe are restored afterwards", 0xC618,
              0x001F, 1);
   } else {
-    gui_text(8, 213, "OK = back to the test page", value, 0x001F, 1);
-    gui_text(8, 224, "hold RUN ~2 s = run the loop test again", 0xC618, 0x001F,
+    gui_text(10, 214, "OK = back to the test page", value, 0x001F, 1);
+    gui_text(10, 225, "hold RUN ~2 s = run the loop test again", 0xC618, 0x001F,
              1);
   }
 }

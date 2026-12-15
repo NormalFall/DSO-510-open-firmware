@@ -180,7 +180,7 @@ make the corresponding source available under the same terms. The AGPL is what
 keeps an open re-implementation of this hardware open.
 
 The custom firmware is provided as-is, without warranty. It is built on
-FreeRTOS (MIT), an Adafruit 5×7 font (BSD), the Artery USB device library
+FreeRTOS (MIT), the Spleen bitmap fonts (BSD-2-Clause), the Artery USB device library
 (BSD-3-Clause) and CMSIS headers (Apache-2.0); those third-party parts stay
 under their own licenses — see `custom-fw/THIRD_PARTY.md`. The vendor firmware
 in `firmware/` belongs to FNIRSI/Artery, is **not** covered by the AGPL, and is

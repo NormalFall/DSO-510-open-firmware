@@ -168,7 +168,7 @@ API lives in `custom-fw/src/dso510/dso510.h`; the external-ADC oscilloscope capt
 is in `custom-fw/src/dso510/scope.c` and streams CSV over the console.  The USB CDC console (`custom-fw/src/usb_serial.c`, using the AT32 USB device stack)
 and a small text/UI library (`custom-fw/src/dso510/gui.c`) render a 320x240 status page
 with uptime, flash ID, charger, keys, DMA state, scope stats and a waveform
-preview; the 5x7 font is the BSD-licensed Adafruit-GFX classic font.  The
+preview; the text uses the BSD-licensed Spleen 5x8 and 8x16 bitmap fonts.  The
 custom `update` command stages a new image in the W25Q64 at `0x400000`,
 verifies CRC32, and uses a RAM-resident programmer to write only the
 application region (`0x08007000` + the image size, rounded up to 2 KiB); the
