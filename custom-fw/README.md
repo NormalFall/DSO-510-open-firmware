@@ -90,9 +90,9 @@ make report   # image size + SHA-256, section sizes, .ramfunc range, free RAM
 ```
 
 `make report` is the single source of truth for the numbers that change with
-every commit.  They are deliberately **not** written into this README or
-`AGENTS.md` - if you need them (release notes, review thread, bug report),
-run the target instead:
+every commit.  They are deliberately **not** written into this README or the
+docs under `docs/agents/` - if you need them (release notes, review thread,
+bug report), run the target instead:
 
 ```text
 git      : <describe --always --dirty>

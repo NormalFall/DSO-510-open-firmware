@@ -157,7 +157,8 @@ Documentation:
   command reference, the updater protocol, recovery details. Start here.
 - [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md): how the
   hardware map was recovered.
-- `AGENTS.md`: technical invariants for contributors and coding agents.
+- [`AGENTS.md`](AGENTS.md): technical invariants for contributors and coding
+  agents; the detailed notes live in [`docs/agents/`](docs/agents/).
 
 ## Goals
 
