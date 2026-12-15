@@ -174,8 +174,10 @@ stay in IAP instead of jumping back into the application.  If you miss the
 window, either:
 
 - press **K1** to power off, then hold **OK + Power**, or
-- hold **OK**, then hold any other key for 3 seconds to reset (or send
-  `iap hold` on the serial console).
+- use `iap hold` on the serial console.
+
+The 3 s long-press reset escape is not a recovery path here: on this board it
+powers the unit off instead of rebooting.
 
 `flash.sh` also warns if the source file was copied read-only; the IAP only
 recognises a normal archive-attribute file.
@@ -748,6 +750,9 @@ tasks       FreeRTOS task table (state/prio/stack high-water)
 flash       read W25Q64 JEDEC/MID
 keys        raw state of each button (PWR..LEFT), read straight from the pins
 keys flush  drop queued input events (press/release/chord)
+key         debounced/fake key state from the input service
+key press|release|tap <n|name>  inject a fake edge (PWR refused)
+key chord   inject MODE+OK (release both afterwards)
 lcd         re-init LCD and redraw the status page
 update      stage and program a new app image (used by tools/update.py)
 sine on     start the generator (alias for 'siggen sine')
@@ -776,12 +781,35 @@ locktest    PD13 GPIO write-protect diagnostic
 ```
 
 `iap hold` drops the USB D+ pull-up, resets, and expects you to hold **OK** so
-the bootloader stays in IAP.  Holding any key except K1 for 3 seconds also
-resets the MCU (the console task sees the press pass `KEY_LONG_MS` and resets);
-hold OK through that reset to land in IAP.  Two exceptions never
-reset: MODE+OK, which is the status/test page toggle, and any key on the test
-page, which exists to exercise the buttons and holds RUN/OK to start a test -
-use `iap hold` (or leave the page) to reset from there.
+the bootloader stays in IAP.  Holding any key except K1 for 3 seconds runs the
+long-press reset escape (the console task sees the press pass `KEY_LONG_MS`).
+On this board the soft reset releases PD3, so that escape powers the unit off
+instead of re-enumerating - press PWR to bring it back.  Two exceptions never
+run it: MODE+OK, which is the status/test page toggle, and any key on the test
+page, which exists to exercise the buttons and holds RUN/OK to start a test.
+
+### Fake input (`key`)
+
+`key press|release|tap <n|name>` and `key chord` post synthetic edges through
+the input service, so the status page, the MODE+OK page switch and the
+hold-to-start tests can be exercised without hands on the buttons.  `key`
+prints the debounced state (injected keys included); `keys` stays the raw pin
+state.  PWR cannot be injected (PD2 is EXINT2 and powers the scope off).
+
+```sh
+python3 tools/fake_keys.py --port auto tap OK
+python3 tools/fake_keys.py --port auto chord
+python3 tools/fake_keys.py --port auto "hold RUN 2.2"   # test page: loop test
+python3 tools/fake_keys.py --port auto --file sequence.txt
+```
+
+A hold is a press, a wait and a release; the console's normal 2 s/3 s policy
+applies.  On the status page a hold of 3 s or more runs the long-press reset
+escape, which powers the unit off on this board, so the tool warns.  A bare
+`press` is released when the tool exits; use `--keep-down` to leave it down
+across invocations (and `release`/`tap` to recover).  `sequence.txt` has one
+action per line (`tap`, `press`, `release`, `hold`, `chord`, `wait`, `status`,
+`raw`).
 
 ## LCD note
 

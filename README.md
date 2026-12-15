@@ -104,8 +104,10 @@ can be pushed in; the firmware sees it as three ordinary keys (`LEFT`,
 | 9 | `LEFT` | top wheel, turn left | PB13 | – |
 
 `PWR` turns the unit off (the firmware drives the power-hold line PD3 low).
-Holding any other key for three seconds resets the MCU; holding `OK` while
-powering on is the recovery path into the vendor bootloader.  The custom
+Holding any other key for three seconds runs the long-press reset escape; on
+this board the soft reset drops PD3 and powers the unit off, so press PWR to
+bring it back.  Holding `OK` while powering on is the recovery path into the
+vendor bootloader.  The custom
 firmware prints the button *names* (`OK`, `MODE`, ...) on the LCD and on the
 console - the mapping lives in `key_name()` in
 [`custom-fw/src/dso510/dso510.c`](custom-fw/src/dso510/dso510.c).

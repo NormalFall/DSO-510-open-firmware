@@ -36,7 +36,8 @@ Hold and long press are **console policy, not input events**.
 `console_key_gestures()` in `src/main.c` runs on the console's 1 ms tick:
 
 - For each key it compares `millis() - input_press_ms(key)` against
-  `KEY_HOLD_MS` (2 s, `app_test_hold()`) and `KEY_LONG_MS` (3 s, reset), and
+  `KEY_HOLD_MS` (2 s, `app_test_hold()`) and `KEY_LONG_MS` (3 s, reset
+  escape), and
   remembers the press timestamp that already fired each gesture.  A gesture
   happens **once per press while the key is still down** and re-arms on the
   next press.
@@ -65,6 +66,29 @@ down again.
 console output, no kernel calls), then drives PD3 low and parks the CPU.
 `power_off()` (the `off` command) uses the same path.  Do not post a power-off
 key event - it could be delayed by a test.
+
+## Fake input (console debug)
+
+`key press|release|tap <n|name>` and `key chord` call `input_inject_*()` in
+`src/input/input.c`: synthetic edges go through the same queue and the same
+`s_press_ms` state as the scanner, so the console, `console_key_gestures()` and
+the test pages behave exactly as for a real press.  `key` alone prints the
+debounced state; `keys` still prints the raw pins.  `tools/fake_keys.py` wraps
+the commands for scripted sequences (`tap`, `hold`, `chord`, `--file`).
+
+- Only the console task injects (the queue send is thread-safe, the
+  `s_press_ms` one-writer rule is not).  Keep hands off the buttons meanwhile:
+  a physical press of the same key takes it over (the scanner clears the fake
+  flag), so `key release` will not release it.
+- PWR is refused - PD2 is EXINT2, so power-off stays a hardware path.
+- Injection only makes edges: a hold is `key press`, the wait, `key release`,
+  not a new event kind.  `KEY_LONG_MS` still runs the reset escape, which on
+  this board powers the unit off (the soft reset drops PD3), so the host tool
+  warns and releases `press` keys when it exits.  Separate MODE and OK presses
+  produce one CHORD, exactly like the scanner.
+- `test key <n>` remains the test-page shortcut (it calls
+  `app_test_key_inject()` directly and bypasses the queue); use `key ...` to
+  exercise the real event path.
 
 ## Page switching
 

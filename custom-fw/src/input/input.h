@@ -85,4 +85,20 @@ int input_key_down(int key);
 /* 1 while MODE and OK are both down (the chord gesture is in progress). */
 int input_chord_down(void);
 
+/* ------------------------------------------------------------------ */
+/* Fake input (console debug / scripted tests)                        */
+/* ------------------------------------------------------------------ */
+/* Post synthetic edges through the same queue and the same published press
+ * state as the scanner, so the console, its hold policy and the test pages
+ * cannot tell them from a physical press.  Only the console task calls these
+ * (the queue send is thread-safe, the one-writer rule for s_press_ms is not):
+ * keep hands off the buttons while injecting, and do not inject PWR - PD2 is
+ * EXINT2 and power-off stays a hardware path.  Return 0 on success, -1 when
+ * the key is invalid/already in that state or the queue is full. */
+int input_inject_press(int key);
+int input_inject_release(int key);
+/* Press MODE and OK together; the second press posts the CHORD (separate
+ * `input_inject_press()` calls for the pair do the same). */
+int input_inject_chord(void);
+
 #endif /* DSO510_INPUT_H */

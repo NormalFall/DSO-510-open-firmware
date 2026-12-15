@@ -12,6 +12,10 @@ Commands that matter for agent workflows:
 info        uptime, DMA state, heap free/min-ever
 tasks       7 tasks + state/prio/stack high-water marks
 keys [flush]  raw pin state of each button / drop queued input events
+key [press|release|tap <n|name> | chord]
+            inject fake input through the input service (`key` alone prints
+            debounced state; names or codes 2..9; PWR refused;
+            tools/fake_keys.py scripts it)
 flash       W25Q64 JEDEC/MID (must be EF4017/EF16)
 selftest    clock / SPI flash / battery / scope / DAC-DMA checks (probes the
             generator path and restores its on/off state)

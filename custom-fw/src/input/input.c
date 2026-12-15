@@ -59,12 +59,12 @@ void input_flush(void)
   }
 }
 
-static void post(input_event_kind_t kind, int key, uint32_t down_ms)
+static int post(input_event_kind_t kind, int key, uint32_t down_ms)
 {
   input_event_t ev;
 
   if (s_queue == NULL) {
-    return;
+    return 0;
   }
 
   ev.kind = kind;
@@ -73,7 +73,7 @@ static void post(input_event_kind_t kind, int key, uint32_t down_ms)
   ev.t_ms = millis();
   ev.held_ms = (kind == INPUT_EVENT_PRESS) ? 0u : (ev.t_ms - down_ms);
   /* Full queue: drop the event, never block the scanner. */
-  (void)xQueueSend(s_queue, &ev, 0);
+  return xQueueSend(s_queue, &ev, 0) == pdTRUE ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -106,6 +106,113 @@ int input_chord_down(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* Fake input (console debug / scripted tests)                        */
+/* ------------------------------------------------------------------ */
+/* The scanner only clears s_press_ms for keys it saw go down itself
+ * (s_keys[code].down), so an injected press stays down until the matching
+ * input_inject_release().  A physical press of the same key in that window
+ * overwrites the timestamp; fake input is a debug facility, not a second
+ * input source, and the console tells the caller to keep hands off. */
+static int inject_key_valid(int key)
+{
+  return key >= KEY_RUN && key <= KEY_LEFT;
+}
+
+/* Separate `key press MODE` / `key press OK` must become one CHORD just like
+ * two physical presses do; this is the injection-side twin of s_chord_sent. */
+static int s_inject_chord_sent;
+
+/* Keys whose press timestamp came from injection, so `key release` can never
+ * clear a physical press the host did not make.  The scanner clears the flag
+ * when it takes the key over with a real press. */
+static uint8_t s_fake_down[KEY_LEFT + 1];
+
+int input_inject_press(int key)
+{
+  if (!inject_key_valid(key) || s_press_ms[key] != 0u) {
+    return -1;
+  }
+
+  uint32_t now = millis();
+  if (now == 0u) {
+    now = 1u; /* 0 means "up" */
+  }
+
+  if (!post(INPUT_EVENT_PRESS, key, now)) {
+    return -1;
+  }
+  s_press_ms[key] = now;
+  s_fake_down[key] = 1;
+
+  if (key == KEY_MODE || key == KEY_OK) {
+    if (s_press_ms[KEY_MODE] != 0u && s_press_ms[KEY_OK] != 0u) {
+      if (!s_inject_chord_sent &&
+          post(INPUT_EVENT_CHORD, KEY_OK, s_press_ms[KEY_OK])) {
+        s_inject_chord_sent = 1;
+      }
+    } else {
+      s_inject_chord_sent = 0;
+    }
+  }
+  return 0;
+}
+
+int input_inject_release(int key)
+{
+  if (!inject_key_valid(key) || !s_fake_down[key]) {
+    return -1;
+  }
+
+  uint32_t down = s_press_ms[key];
+  if (down == 0u) {
+    return -1;
+  }
+
+  if (!post(INPUT_EVENT_RELEASE, key, down)) {
+    return -1;
+  }
+  s_press_ms[key] = 0u;
+  s_fake_down[key] = 0;
+
+  if (!input_chord_down()) {
+    s_inject_chord_sent = 0;
+  }
+  return 0;
+}
+
+int input_inject_chord(void)
+{
+  /* Refuse if either key is already down: releasing it below would clear a
+   * press this call did not make (fake or physical). */
+  if (s_press_ms[KEY_MODE] != 0u || s_press_ms[KEY_OK] != 0u) {
+    return -1;
+  }
+
+  /* The second press posts the CHORD (same order as the scanner), so both
+   * edges are followed by one chord event and both keys stay down until the
+   * caller releases them. */
+  int mode_ok = (input_inject_press(KEY_MODE) == 0);
+  int ok_ok = (input_inject_press(KEY_OK) == 0);
+  if (!mode_ok || !ok_ok) {
+    if (mode_ok) {
+      (void)input_inject_release(KEY_MODE);
+    }
+    if (ok_ok) {
+      (void)input_inject_release(KEY_OK);
+    }
+    return -1;
+  }
+  if (!s_inject_chord_sent) {
+    /* The two edges are queued but the CHORD was dropped (full queue): do not
+     * leave the pair pressed. */
+    (void)input_inject_release(KEY_MODE);
+    (void)input_inject_release(KEY_OK);
+    return -1;
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Scanner task                                                       */
 /* ------------------------------------------------------------------ */
 void input_task(void *arg)
@@ -134,6 +241,7 @@ void input_task(void *arg)
       k->up_count = 0;
       k->down_ms = now;
       s_press_ms[code] = now;
+      s_fake_down[code] = 0; /* a real press supersedes an injected one */
 
       /* PWR (K1) is tracked but not posted: its pin is EXINT2 and shuts the
        * board down in the interrupt handler, so no event may delay it. */
@@ -174,6 +282,10 @@ void input_task(void *arg)
 
       k->down = 0;
       s_press_ms[code] = 0u;
+      s_fake_down[code] = 0;
+      if (!input_chord_down()) {
+        s_inject_chord_sent = 0;
+      }
 
       /* PWR is not an event (see above); its release only re-arms EXINT2. */
       if (code != KEY_PWR) {

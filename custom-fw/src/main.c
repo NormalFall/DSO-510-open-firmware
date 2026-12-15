@@ -16,9 +16,9 @@
  * The input service (src/input/) reports raw edges with timestamps; the hold
  * and long-press gestures below are console policy built on top of them.
  *
- * Console commands: help, info, flash, keys, lcd, siggen, sine on|off,
- * buzzer off, scope, battery, test, selftest, tasks, off, iap hold, iapflag,
- * dump, locktest, update.
+ * Console commands: help, info, flash, keys, key (fake input), lcd, siggen,
+ * sine on|off, buzzer off, scope, battery, test, selftest, tasks, off,
+ * iap hold, iapflag, dump, locktest, update.
  */
 
 #include "FreeRTOS.h"
@@ -65,6 +65,9 @@ static void print_help(void)
   uart_puts("  flash       read W25Q64 JEDEC/MID\r\n");
   uart_puts("  keys        raw state of each button (PWR, RUN, UP, ...)\r\n");
   uart_puts("  keys flush  drop queued button events\r\n");
+  uart_puts("  key         debounced/fake key state (input service)\r\n");
+  uart_puts("  key press|release|tap <n|name>  inject a fake edge (2..9)\r\n");
+  uart_puts("  key chord   inject MODE+OK (then release both)\r\n");
   uart_puts("  pwrdbg      PWR/PD2 EXINT2 shutdown state (diagnostic)\r\n");
   uart_puts("  lcd         re-init LCD and redraw the status page\r\n");
   uart_puts("  siggen      print the signal generator state\r\n");
@@ -347,6 +350,149 @@ static void cmd_test(const char *args)
   }
 }
 
+/* Fake input (`key ...`): scripted key edges without hands on the buttons.
+ * Names are case-insensitive and a numeric code (KEY_PWR..KEY_LEFT) works too;
+ * PWR is refused because PD2 is EXINT2 and power-off stays a hardware path. */
+static int parse_key(const char *text)
+{
+  char name[8];
+  unsigned n = 0;
+
+  while (*text == ' ') {
+    text++;
+  }
+  if (*text == '\0') {
+    return 0;
+  }
+
+  if (*text >= '0' && *text <= '9') {
+    char *end;
+    unsigned long code = strtoul(text, &end, 0);
+    while (*end == ' ') {
+      end++;
+    }
+    if (*end == '\0' && code >= KEY_PWR && code <= KEY_LEFT) {
+      return (int)code;
+    }
+    return 0;
+  }
+
+  while (*text != '\0' && *text != ' ' && n + 1u < sizeof(name)) {
+    char c = *text++;
+    if (c >= 'a' && c <= 'z') {
+      c = (char)(c - 'a' + 'A');
+    }
+    name[n++] = c;
+  }
+  name[n] = '\0';
+  while (*text == ' ') {
+    text++;
+  }
+  if (*text != '\0') {
+    return 0;
+  }
+
+  for (int code = KEY_PWR; code <= KEY_LEFT; code++) {
+    if (strcmp(name, key_name(code)) == 0) {
+      return code;
+    }
+  }
+  return 0;
+}
+
+static void print_key_state(void)
+{
+  uart_puts("key state:");
+  for (int i = KEY_PWR; i <= KEY_LEFT; i++) {
+    uart_printf(" %s=%d", key_name(i), input_key_down(i));
+    if (input_key_down(i)) {
+      uart_printf("(%lums)", (unsigned long)input_held_ms(i));
+    }
+  }
+  uart_puts("\r\nkey raw  :");
+  for (int i = KEY_PWR; i <= KEY_LEFT; i++) {
+    uart_printf(" %s=%d", key_name(i), key_is_down(i));
+  }
+  uart_puts("\r\n");
+}
+
+static void cmd_key(const char *args)
+{
+  const char *p = args;
+  while (*p == ' ') {
+    p++;
+  }
+
+  if (*p == '\0') {
+    print_key_state();
+    return;
+  }
+
+  const char *key_text = NULL;
+  int action = 0; /* 1 press, 2 release, 3 tap, 4 chord */
+
+  if (strncmp(p, "press", 5) == 0 && (p[5] == ' ' || p[5] == '\0')) {
+    action = 1;
+    key_text = p + 5;
+  } else if (strncmp(p, "release", 7) == 0 &&
+             (p[7] == ' ' || p[7] == '\0')) {
+    action = 2;
+    key_text = p + 7;
+  } else if (strncmp(p, "tap", 3) == 0 && (p[3] == ' ' || p[3] == '\0')) {
+    action = 3;
+    key_text = p + 3;
+  } else if (strcmp(p, "chord") == 0) {
+    action = 4;
+  }
+
+  if (action == 0) {
+    uart_puts("key: usage: key [press|release|tap <n|name> | chord]\r\n");
+    return;
+  }
+
+  if (action == 4) {
+    if (input_inject_chord() == 0) {
+      uart_puts("key: injected chord MODE+OK (release both when done)\r\n");
+    } else {
+      uart_puts("key: chord failed (MODE/OK already down or queue full)\r\n");
+    }
+    return;
+  }
+
+  int key = parse_key(key_text);
+  if (key == 0) {
+    uart_puts("key: unknown key (use a name like RUN or a code 2..9)\r\n");
+    return;
+  }
+  if (key == KEY_PWR) {
+    uart_puts("key: PWR is EXINT2 and cannot be injected\r\n");
+    return;
+  }
+
+  if (action == 1) {
+    if (input_inject_press(key) == 0) {
+      uart_printf("key: injected press %s\r\n", key_name(key));
+    } else {
+      uart_printf("key: %s is already down (or the queue is full)\r\n",
+                  key_name(key));
+    }
+  } else if (action == 2) {
+    if (input_inject_release(key) == 0) {
+      uart_printf("key: injected release %s\r\n", key_name(key));
+    } else {
+      uart_printf("key: %s is not down (or the queue is full)\r\n",
+                  key_name(key));
+    }
+  } else if (input_inject_press(key) != 0) {
+    uart_printf("key: %s is already down (or the queue is full)\r\n",
+                key_name(key));
+  } else if (input_inject_release(key) == 0) {
+    uart_printf("key: injected tap %s\r\n", key_name(key));
+  } else {
+    uart_printf("key: tap %s failed, the key stayed down\r\n", key_name(key));
+  }
+}
+
 /* Signal generator (board-level DAC1/TMR6/DMA2 C3 path, siggen.c). */
 static void print_siggen(void)
 {
@@ -536,6 +682,8 @@ static void handle_command(const char *cmd)
     uart_puts("\r\n");
   } else if (strcmp(cmd, "pwrdbg") == 0) {
     power_key_debug();
+  } else if (strcmp(cmd, "key") == 0 || strncmp(cmd, "key ", 4) == 0) {
+    cmd_key(cmd + 3);
   } else if (strcmp(cmd, "lcd") == 0) {
     app_ui_reinit_lcd();
     uart_puts("LCD re-initialised by the GUI task\r\n");
